@@ -14,9 +14,14 @@ import (
 type inputSessionBackend struct {
 	sessionbackend.SessionBackend
 	name      string
+	summaries []sessionbackend.SessionSummary
 	input     string
 	submitted sessionbackend.SubmitReq
 	submitErr error
+}
+
+func (s *inputSessionBackend) List(_ context.Context) ([]sessionbackend.SessionSummary, error) {
+	return s.summaries, nil
 }
 
 func (s *inputSessionBackend) Observe(_ context.Context, name string) (sessionbackend.SessionState, error) {
@@ -117,5 +122,27 @@ func TestKeysAllowsShiftTab(t *testing.T) {
 	want := name + ":\x1b[Z"
 	if got := terminal.input; got != want {
 		t.Fatalf("terminal input mismatch:\ngot  %q\nwant %q", got, want)
+	}
+}
+
+func TestResolveSessionRefusesAmbiguousDuplicateLabels(t *testing.T) {
+	terminal := &inputSessionBackend{
+		name: "2026-1218-1000-aaaa",
+		summaries: []sessionbackend.SessionSummary{
+			{ID: "2026-1218-1000-aaaa", Label: "Roami", Backend: sessionbackend.BackendNative},
+			{ID: "2026-1218-1001-bbbb", Label: "Roami", Backend: sessionbackend.BackendNative},
+			{ID: "2026-1218-1002-cccc", Label: "Unique", Backend: sessionbackend.BackendNative},
+		},
+	}
+	h := &Handler{NativeBackend: terminal}
+
+	if got := h.resolveSession("2026-1218-1001-bbbb"); got != "2026-1218-1001-bbbb" {
+		t.Fatalf("exact ID resolution = %q, want %q", got, "2026-1218-1001-bbbb")
+	}
+	if got := h.resolveSession("Unique"); got != "2026-1218-1002-cccc" {
+		t.Fatalf("unique label resolution = %q, want %q", got, "2026-1218-1002-cccc")
+	}
+	if got := h.resolveSession("Roami"); got != "" {
+		t.Fatalf("ambiguous duplicate label resolved to %q, want empty string", got)
 	}
 }

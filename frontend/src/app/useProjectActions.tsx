@@ -158,6 +158,7 @@ export function useProjectActions({ data, directory, workspace, runtime, isMobil
     } catch (e: any) { antMessage.error(sessionCreateError(e, t)) }
   }
   const renameOpenTerm = (oldName: string, newName: string) => { workspace.renameOpenTerm(oldName, newName); runtime.rename(oldName, newName) }
+  const reviveOpenTerm = (fromId: string, toId: string) => { workspace.replaceTermId(fromId, toId); runtime.rename(fromId, toId) }
   function closeTerm(name: string) { workspace.closeTerm(name); delete termRefs.current[name] }
   const finishTask = (task: TreeTask) => {
     const [first, ...rest] = task.sessions.map((s) => s.name)
@@ -224,7 +225,7 @@ export function useProjectActions({ data, directory, workspace, runtime, isMobil
 
   </>
   return {
-    tree, openTerm, closeTerm, renameOpenTerm, onTreeTask, onTreeProject, newTerminalInTask, newTerminalAt, activeTaskLabel, finishTask, removeProject,
+    tree, openTerm, closeTerm, renameOpenTerm, reviveOpenTerm, onTreeTask, onTreeProject, newTerminalInTask, newTerminalAt, activeTaskLabel, finishTask, removeProject,
     newTask,
     setNewTaskDir, addProject: () => setNewProjectOpen(true), renameSession: setRenameInTree,
     renameTask: (key: TaskKey, name: string) => { setRenameTask({ key, name }); setRenameTaskVal(prefs.taskNames?.[key] || name) },

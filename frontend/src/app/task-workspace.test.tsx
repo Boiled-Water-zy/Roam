@@ -21,7 +21,7 @@ function useWorkspace(mobile = false) {
 }
 beforeEach(() => {
   projectState.table = {}
-  localStorage.clear(); go.mockClear(); history.replaceState(null, '', '#/w')
+  localStorage.clear(); sessionStorage.clear(); go.mockClear(); history.replaceState(null, '', '#/w')
   server = { revision: 1, terms: ['$1'], active: '$1', files: [], activeFile: '' }
   mock.api.mockReset().mockImplementation(async (method, path, body) => {
     if (path === '/agent/native-sessions') return { data: [] }
@@ -331,4 +331,67 @@ it.each([false, true])('keeps a newly opened terminal selected while the roster 
   sessions = [previous, other]
   await act(async () => result.current.directory.refresh())
   await waitFor(() => expect(server.active).toBe(previous.id))
+})
+
+describe('mobile selection isolation, unavailable fallback, and dormant revival', () => {
+  it('keeps phone active selection isolated when another client switches active or opens a sub-session across refreshes', async () => {
+    server = { revision: 1, terms: ['$1', '$2'], active: '$1', files: [], activeFile: '' }
+    const { result } = renderHook(() => useWorkspace(true))
+    await waitFor(() => expect(result.current.workspace.active).toBe('alpha'))
+    act(() => result.current.workspace.openTerm('beta'))
+    expect(result.current.workspace.active).toBe('beta')
+    expect(result.current.workspace.overlay).toBe(true)
+
+    // Another window switches active back to alpha and opens a new session.
+    server = { revision: server.revision + 1, terms: ['$1', '$2', '$3'], active: '$1', files: [], activeFile: '' }
+    act(() => document.dispatchEvent(new Event('visibilitychange')))
+    await waitFor(() => expect(result.current.workspace.terms).toContain('$3'))
+    expect(result.current.workspace.active).toBe('beta')
+    expect(result.current.workspace.overlay).toBe(true)
+  })
+
+  it('closes mobile overlay without jumping to another open session when the active session becomes unavailable', async () => {
+    server = { revision: 1, terms: ['$1', '$2'], active: '$1', files: [], activeFile: '' }
+    const { result } = renderHook(() => useWorkspace(true))
+    await waitFor(() => expect(result.current.workspace.active).toBe('alpha'))
+    act(() => result.current.workspace.openTerm('beta'))
+    expect(result.current.workspace.active).toBe('beta')
+    expect(result.current.workspace.overlay).toBe(true)
+
+    // Remote client closes beta while alpha remains open.
+    server = { revision: server.revision + 1, terms: ['$1'], active: '$1', files: [], activeFile: '' }
+    act(() => document.dispatchEvent(new Event('visibilitychange')))
+    await waitFor(() => expect(result.current.workspace.overlay).toBe(false))
+    expect(result.current.workspace.active).toBeNull()
+    expect(result.current.workspace.terms).toEqual(['alpha'])
+  })
+
+  it('migrates dormant session ID atomically on revival without jumping to a sibling session', async () => {
+    const dormantA = '2026-1218-0900-aaaa'
+    const revivedA = '2026-1218-0905-bbbb'
+    const liveB = '2026-1218-0800-cccc'
+    let sessions = [{ id: liveB, name: liveB }, { id: dormantA, name: dormantA }]
+    const base = mock.api.getMockImplementation()!
+    mock.api.mockImplementation((method, path, body) => path === '/sessions' ? Promise.resolve(sessions) : base(method, path, body))
+    server = { revision: 1, terms: [liveB], active: liveB, files: [], activeFile: '' }
+
+    const { result } = renderHook(() => useWorkspace(true))
+    await waitFor(() => expect(result.current.workspace.active).toBe(liveB))
+
+    act(() => result.current.workspace.openTerm(dormantA))
+    expect(result.current.workspace.active).toBe(dormantA)
+    expect(result.current.workspace.overlay).toBe(true)
+
+    act(() => result.current.workspace.replaceTermId(dormantA, revivedA))
+    expect(result.current.workspace.active).toBe(revivedA)
+    expect(result.current.workspace.terms).toEqual([liveB, revivedA])
+
+    // Subsequent roster refresh drops dormantA and lists revivedA.
+    sessions = [{ id: liveB, name: liveB }, { id: revivedA, name: revivedA }]
+    await act(async () => { result.current.directory.refresh() })
+    await waitFor(() => expect(server.terms).toEqual([liveB, revivedA]))
+    expect(result.current.workspace.active).toBe(revivedA)
+    expect(result.current.workspace.terms).toEqual([liveB, revivedA])
+    expect(result.current.workspace.overlay).toBe(true)
+  })
 })

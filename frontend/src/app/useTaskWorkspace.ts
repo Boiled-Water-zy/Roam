@@ -1,5 +1,8 @@
+import { message } from 'antd'
 import { useEffect, useMemo, useRef, useState, type SetStateAction } from 'react'
 import type { FileTabMode } from '../components/files/FilePathBar'
+import { refreshSessionLists } from '../components/sessions/native-session-list'
+import { sessionDisplay } from '../components/sessions/session-label'
 import { useSessionProjects } from '../components/sessions/session-project'
 import { isLooseTask, taskKeyOf, type TaskKey } from '../components/sessions/task-key'
 import { pruneTabInspector } from '../components/shell/tab-inspector-memory'
@@ -9,6 +12,7 @@ import { useBackDismiss } from '../components/shell/useBackDismiss'
 import { useWorkspaceLayout } from '../components/shell/useWorkspaceLayout'
 import { dropDeadTokens, type FileTab } from '../components/terminal/term-tabs-store'
 import { nativeSessionId } from '../components/sessions/session-record'
+import { useI18n } from '../i18n'
 import { TASK_ROUTE } from '../route-hash'
 import { useWorkspaceState } from './useWorkspaceState'
 
@@ -23,6 +27,7 @@ type TaskWorkspaceOptions = {
 }
 
 export function useTaskWorkspace({ directory: data, nodeId: curNodeId, desktop: hasSider, mobile: isMobile, page: tab, navigate: go }: TaskWorkspaceOptions) {
+  const { t } = useI18n()
   const { sessIds, sessList, cliIds, nativeIds, closingNames } = data
   const saved = useWorkspaceState(curNodeId, data)
   const openingTerms = useMemo(() => new Set<string>(), [curNodeId])
@@ -37,8 +42,9 @@ export function useTaskWorkspace({ directory: data, nodeId: curNodeId, desktop: 
         .filter(id => !nativeSessionId(id) || !data.nativeSessionsLoaded || !!sessIds.byId[id] || openingTerms.has(id))
         .map(id => sessIds.byName[id] || id))]
       const selected = sessIds.byName[state.active] || state.active
-      return { ...state, terms, active: terms.includes(selected) ? selected : terms[terms.length - 1] || '' }
-    })
+      // Never auto-jump to another session when the selected session disappears from the roster.
+      return { ...state, terms, active: selected && terms.includes(selected) ? selected : '' }
+    }, { reason: 'reconcile' })
   }, [sessIds, cliIds, nativeIds, closingNames, openingTerms, data.sessListLoaded, data.nativeSessionsLoaded, saved.loaded, saved.update])
   const toName = (id: string) => sessIds?.byId[id] || id
   const toId = (name: string) => sessIds?.byName[name] || name
@@ -62,7 +68,7 @@ export function useTaskWorkspace({ directory: data, nodeId: curNodeId, desktop: 
         return owners.length === 1 ? { ...file, session: owners[0] } : file
       })
       return { ...state, files, activeFile: files.some(file => file.path === state.activeFile) ? state.activeFile : '' }
-    })
+    }, { reason: 'reconcile' })
   }, [saved.loaded, saved.state.terms, saved.state.files, sessIds, projTable, saved.update])
   const fileTabs = saved.state.files
   const setFileTabs = (action: SetStateAction<FileTab[]>) => saved.update(state => ({ ...state, files: valueOf(action, state.files) }))
@@ -125,6 +131,22 @@ export function useTaskWorkspace({ directory: data, nodeId: curNodeId, desktop: 
   const space = useWorkspaceLayout(terms.length > 0 || fileTabs.length > 0 || taskView, taskView)
   const pageVisible = isMobile ? !overlay : !taskView && space.mode !== 'focus'
   useEffect(() => { if (saved.loaded && !terms.length && !fileTabs.length) { setOverlay(false); space.setFocus('none') } }, [saved.loaded, terms.length, fileTabs.length])
+  useEffect(() => {
+    if (isMobile && overlay && saved.loaded && !active && !curFile) {
+      setOverlay(false)
+    }
+  }, [isMobile, overlay, saved.loaded, active, curFile])
+  useEffect(() => {
+    if (!saved.unavailableActive) return
+    const lost = toName(saved.unavailableActive)
+    saved.clearUnavailable()
+    if (isMobile && overlay) {
+      setOverlay(false)
+      void message.warning(t('terminal.sessionUnavailable', { name: sessionDisplay(lost) || lost }))
+    } else if (!isMobile && (taskView || space.mode !== 'page')) {
+      void message.warning(t('terminal.sessionUnavailable', { name: sessionDisplay(lost) || lost }))
+    }
+  }, [saved.unavailableActive, saved.clearUnavailable, isMobile, overlay, taskView, space.mode, t])
 
   useEffect(() => {
     pruneTabInspector([...saved.state.terms.map(id => `s:${id}`), ...fileTabs.map(file => `f:${file.path}`)])
@@ -148,15 +170,48 @@ export function useTaskWorkspace({ directory: data, nodeId: curNodeId, desktop: 
     // Stable IDs keep the same tab when its display name changes.
     data.rename(oldName, newName)
   }
-  const closeTerm = (name: string) => {
-    openingTerms.delete(toId(name))
+  const replaceTermId = (fromName: string, toNameArg: string) => {
+    if (!fromName || !toNameArg || fromName === toNameArg) return
+    const fromId = toId(fromName)
+    const nextId = toId(toNameArg)
+    openingTerms.delete(fromId)
+    openingTerms.add(nextId)
+    if (taskHint.current[fromName]) {
+      taskHint.current[toNameArg] = taskHint.current[fromName]
+      delete taskHint.current[fromName]
+    }
+    data.replaceId(fromId, nextId)
     saved.update(state => {
-      const next = state.terms.filter(id => id !== toId(name))
+      const terms = [...new Set(state.terms.map(id => (id === fromId ? nextId : id)))]
+      const files = state.files.map(file => ({
+        ...file,
+        ...(file.session === fromId ? { session: nextId } : {}),
+        ...(file.task === `loose:${fromName}` ? { task: `loose:${toNameArg}` } : {}),
+      }))
+      return {
+        ...state,
+        terms: terms.includes(nextId) ? terms : [...terms, nextId],
+        active: state.active === fromId ? nextId : state.active,
+        files,
+      }
+    }, { reason: 'replace' })
+    refreshSessionLists()
+  }
+  const closeTerm = (name: string) => {
+    const closingId = toId(name)
+    openingTerms.delete(closingId)
+    const closingCurrentOnMobile = isMobile && saved.state.active === closingId
+    saved.update(state => {
+      const next = state.terms.filter(id => id !== closingId)
       const current = activeTaskRef.current
       const pool = current ? next.filter(id => keyOf(toName(id)) === current) : next
-      const files = state.files.filter(file => file.session ? file.session !== toId(name) : file.task !== keyOf(name) || next.some(id => keyOf(toName(id)) === file.task))
-      return { ...state, terms: next, files, activeFile: files.some(file => file.path === state.activeFile) ? state.activeFile : '', active: state.active === toId(name) ? pool[pool.length - 1] || next[next.length - 1] || '' : state.active }
+      const files = state.files.filter(file => file.session ? file.session !== closingId : file.task !== keyOf(name) || next.some(id => keyOf(toName(id)) === file.task))
+      const nextActive = state.active === closingId
+        ? (isMobile ? '' : pool[pool.length - 1] || next[next.length - 1] || '')
+        : state.active
+      return { ...state, terms: next, files, activeFile: files.some(file => file.path === state.activeFile) ? state.activeFile : '', active: nextActive }
     })
+    if (closingCurrentOnMobile) setOverlay(false)
   }
   const reorderTerm = (name: string, to: number) => setTerms((ts) => {
     const cur = activeTaskRef.current
@@ -167,6 +222,6 @@ export function useTaskWorkspace({ directory: data, nodeId: curNodeId, desktop: 
     return ts.map((n) => (inTask(n) ? vis[i++] : n))
   })
 
-  return { terms, active, activeFile, fileTabs, curFile, activeTask, activeTaskRef, projTable, keyOf, space, taskView, pageVisible, overlay, setOverlay, openTerm, closeTerm, renameOpenTerm, returnToTask, activateSession, activateFile, fileSession, returnToFileSession, openFileTab, pinFileTab, closeFileTab, setFileMode, setActiveFile, reorderTerm, reveal }
+  return { terms, active, activeFile, fileTabs, curFile, activeTask, activeTaskRef, projTable, keyOf, space, taskView, pageVisible, overlay, setOverlay, openTerm, closeTerm, renameOpenTerm, replaceTermId, returnToTask, activateSession, activateFile, fileSession, returnToFileSession, openFileTab, pinFileTab, closeFileTab, setFileMode, setActiveFile, reorderTerm, reveal }
 }
 export type TaskWorkspace = ReturnType<typeof useTaskWorkspace>

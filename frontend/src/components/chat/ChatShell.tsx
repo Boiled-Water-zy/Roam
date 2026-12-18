@@ -19,7 +19,7 @@ import { sessionDraftKey } from './session-draft'
 import { reachEarlierTop } from './earlier-autoload'
 import { useAgentDraft } from '../agent/chat/useAgentDraft'
 import { useGatewaySessionModelTitle } from '../capabilities/gateway/gateway-model-catalog'
-import { currentNodeId } from '../cluster/node-url'
+import { currentNodeId, useCurrentNodeId } from '../cluster/node-url'
 import { useWorkspaceStateStore } from '../../view-state'
 import { sessionDisplay } from '../sessions/session-label'
 import { ChatActionsProvider } from './actions'
@@ -87,8 +87,12 @@ export function ChatShell({ name, sessionIdentity, accent, placeholder, messages
   active?: boolean
 }) {
   const live = active !== false
+  const liveRef = useRef(live)
+  liveRef.current = live
+  const shellRef = useRef<HTMLDivElement>(null)
   const modelTitle = useGatewaySessionModelTitle(status?.model, live)
-  const store = useWorkspaceStateStore(), node = currentNodeId()
+  const store = useWorkspaceStateStore(), node = useCurrentNodeId()
+  const outboxKey = JSON.stringify([node ?? null, name])
   const page = onSend ? location.hash.split('?')[0] : 'terminal'
   const readingScope = useMemo(() => store.node(node).child('page', page, 'conversation', name, sessionIdentity || '', agent || ''),
     [store, node, page, name, sessionIdentity, agent])
@@ -315,7 +319,14 @@ export function ChatShell({ name, sessionIdentity, accent, placeholder, messages
   //（同一时间只挂一个终端连接），ChatShell 跟着卸载，state 初始化一次就清零了——
   // 于是"切一下会话再切回来，排队中的气泡凭空消失"，其实消息已经发出去、真排在 TUI 队列里，
   // 消失的只是本地这个提示气泡。按会话名存到组件外面，卸载/重挂都读得到同一份。
-  const [outbox, setOutboxState] = useState<{ id: number; text: string }[]>(() => readOnly || !showOutbox ? [] : outboxStore.get(name) || [])
+  const [outbox, setOutboxState] = useState<{ id: number; text: string }[]>(() => readOnly || !showOutbox ? [] : outboxStore.get(outboxKey) || [])
+  useEffect(() => {
+    if (live) return
+    const activeEl = document.activeElement
+    if (activeEl instanceof HTMLElement && shellRef.current?.contains(activeEl)) {
+      activeEl.blur()
+    }
+  }, [live])
   useLayoutEffect(() => {
     const el = boxRef.current
     if (!live) { wasLive.current = false; return }
@@ -343,18 +354,18 @@ export function ChatShell({ name, sessionIdentity, accent, placeholder, messages
   const setOutbox = (fn: (q: { id: number; text: string }[]) => { id: number; text: string }[]) => {
     setOutboxState((q) => {
       const next = fn(q)
-      if (next.length) outboxStore.set(name, next)
-      else outboxStore.delete(name)
+      if (next.length) outboxStore.set(outboxKey, next)
+      else outboxStore.delete(outboxKey)
       return next
     })
   }
-  // 会话名变了（同一个 ChatShell 实例被换绑到另一个会话，理论上不会发生，防御一下）：重新挂载那份
-  const lastName = useRef(name)
+  // 会话或节点变了（同一个 ChatShell 实例被换绑）：重新挂载对应槽位
+  const lastOutboxKey = useRef(outboxKey)
   useEffect(() => {
-    if (readOnly || lastName.current === name) return
-    lastName.current = name
-    setOutboxState(outboxStore.get(name) || [])
-  }, [name, readOnly])
+    if (readOnly || lastOutboxKey.current === outboxKey) return
+    lastOutboxKey.current = outboxKey
+    setOutboxState(outboxStore.get(outboxKey) || [])
+  }, [outboxKey, readOnly])
   // 兜底：忙完了就把排队区清空。按原文对账是主路，但转录里的用户消息可能被加工过
   //（命令展开、系统提醒拼进同一条），万一对不上，这条保证气泡不会永远挂着——
   //  Agent 闲下来就说明队列已经消化完了。
@@ -380,11 +391,14 @@ export function ChatShell({ name, sessionIdentity, accent, placeholder, messages
 
   const send = async () => {
     const original = input, text = original.trim()
-    if (!text || sending || blockedReason) return
+    if (!liveRef.current || !text || sending || blockedReason) return
+    const targetNode = node
     setSending(true); setSendErr('')
     try {
+      if (currentNodeId() !== targetNode) return
       if (onSend) await onSend(text)
       else await api('POST', '/tasks/_/send', { sess: name, msg: text, activity: 'dialogue' })
+      if (currentNodeId() !== targetNode) return
       onTranscriptRefresh?.()
       if (inputRef.current === original) {
         let unchanged = true
@@ -462,7 +476,7 @@ export function ChatShell({ name, sessionIdentity, accent, placeholder, messages
 
   return (
     <ChatActionsProvider value={actions}>
-    <div className="session-chat-shell" style={{ display: 'flex', height: '100%', background: 'var(--bg-base)' }}>
+    <div ref={shellRef} className="session-chat-shell" style={{ display: 'flex', height: '100%', background: 'var(--bg-base)' }}>
       <div style={{ flex: 1, minWidth: 0, display: 'flex', flexDirection: 'column', position: 'relative' }}
         onDragEnter={(e) => { e.preventDefault() }}
         onDragOver={(e) => {
@@ -547,7 +561,7 @@ export function ChatShell({ name, sessionIdentity, accent, placeholder, messages
             stop={busy ? { label: t(onStop ? 'chat.stop' : forceStop ? 'chat.forceStop' : 'chat.stop'), disabled: onStop ? stopDisabled : stopCooling, force: onStop ? false : forceStop, onClick: onStop || stop } : undefined}
             leading={composerLeading ? composerLeading({ pickFiles: () => fileRef.current?.click() }) : <ComposerPlus name={name} agent={agent} status={status} uploading={uploading} onMouseDown={noBlur} onFiles={() => fileRef.current?.click()} onCycleMode={cycleMode} onCommand={sendCommand} onOpenGit={onOpenGit} />}
             settings={composerSettings !== undefined ? composerSettings : (agent && <><button type="button" className="tt-pill conversation-model" aria-label={t('chat.modelPick')} onClick={() => sendCommand('/model')}><span>{modelTitle || t('chat.model')}</span><ChevronDown size={14} /></button>{(agent === 'codex' || agent === 'claude' || status?.effort) && <button type="button" className="tt-pill conversation-thinking" aria-label={t('agent.reasoning.picker', { effort: effortText })} onClick={() => sendCommand(agent === 'claude' ? '/effort' : '/model')}><span>{effortText}</span></button>}</>)}
-            voice={<VoiceInput inline scope={name + ':' + currentNodeId()} hotkey={live} disabled={!live || composerDisabled} accent={accent} onResult={appendText} />} />
+            voice={<VoiceInput inline scope={JSON.stringify([node ?? null, name])} hotkey={live} disabled={!live || composerDisabled} accent={accent} onResult={appendText} />} />
         </div>}
       </div>
     </div>

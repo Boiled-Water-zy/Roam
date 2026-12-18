@@ -69,6 +69,7 @@ export default {
   'terminal.status.disconnected': 'Disconnected',
   'terminal.status.exited': 'Session ended',
   'terminal.status.gone': 'Session no longer exists',
+  'terminal.sessionUnavailable': 'Session "{name}" is no longer available.',
   'terminal.mobileInputPlaceholder': 'Type text, then Enter / Send → terminal',
   'terminal.dropToMention': 'Drop to insert as @file reference',
   'terminal.openInNewTabTitle': 'Open this session fullscreen in a new browser tab',

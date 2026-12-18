@@ -17,6 +17,7 @@ type TerminalActions = {
   openTerm: TaskWorkspace['openTerm']
   closeTerm: (name: string) => void
   renameOpenTerm: (oldName: string, newName: string) => void
+  reviveOpenTerm: (fromId: string, toId: string) => void
   newTerminalInTask: (kind: 'shell' | AgentKind) => Promise<void>
 }
 type WorkspaceTerminalsProps = {
@@ -40,7 +41,7 @@ export default function WorkspaceTerminals({ workspace, runtime, inspector, page
   const { terms, active, taskView, space, activateSession, setOverlay, fileTabs, curFile, closeFileTab, pinFileTab, setFileMode, reveal, openFileTab, reorderTerm } = workspace
   const { fontSize, setFontSize, statusMap, setStatus, activityMap, termRefs, claudeMap, codexMap, openCodeMap } = runtime
   const { pageTabs, closePageTab, closePageTabs, tabBarHost, selectPage } = pages
-  const { openTerm, closeTerm, renameOpenTerm, newTerminalInTask } = actions
+  const { openTerm, closeTerm, renameOpenTerm, reviveOpenTerm, newTerminalInTask } = actions
   const { toggleInspector, showInspector } = inspector
   const { tab, go } = routing
   const sendKey = (seq: string) => active && termRefs.current[active]?.send(seq)
@@ -56,6 +57,7 @@ export default function WorkspaceTerminals({ workspace, runtime, inspector, page
       claudeMap={claudeMap} codexMap={codexMap} openCodeMap={openCodeMap}
       agentKinds={agentKinds} antigravityChat={antigravityChat} mcodeChat={mcodeChat}
       onRename={renameOpenTerm}
+      onRevived={reviveOpenTerm}
       onCollapse={hasSider ? undefined : () => { setOverlay(false); space.setDockOpen(false) }}
       onReorder={reorderTerm}
       sessionVisible={sessionVisible}

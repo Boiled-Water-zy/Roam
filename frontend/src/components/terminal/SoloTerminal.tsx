@@ -278,6 +278,7 @@ export default function SoloTerminal({ name }: { name: string }) {
             onCollapse={hasSider ? undefined : () => { location.hash = '#/home' }}
             onOpenSession={paletteActions.openSession}
             onRename={(_, newName) => { location.hash = '#/term/' + encodeURIComponent(newName) }}
+            onRevived={(_, newName) => { location.hash = '#/term/' + encodeURIComponent(newName) }}
             onOpenFile={(path, line) => openFileTab(path, line)}
             onOpenGit={hasSider ? () => showInspector('git') : undefined}
             inspector={hasSider ? { open: !space.inspectorCollapsed, toggle: toggleInspector } : undefined}

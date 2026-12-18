@@ -5,6 +5,7 @@ import { usePageEffect } from '../../page-activity'
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { Input, Modal, Spin, App as AntApp } from 'antd'
 import { api } from '../../api'
+import { useCurrentNodeId } from '../cluster/node-url'
 import { pollWhileVisible } from '../../visible-poll'
 import { isManagedSwarmSession, useSwarmSessionMembership } from '../swarm/swarm-session-membership'
 import { useI18n } from '../../i18n'
@@ -44,16 +45,21 @@ export default function MobileSessions({ onOpen, onNewTask, onNewInWorktree, ope
   searchNonce?: number
 }) {
   const { t, locale } = useI18n()
+  const node = useCurrentNodeId()
   const labelRevision = useSessionLabelRevision()
   const overview = useSessionOverview()
-  const [items, setItems] = useState<OverviewItem[] | null>(() => readMobileOverview())
+  const [items, setItems] = useState<OverviewItem[] | null>(() => readMobileOverview(node))
   const [, setActivityTick] = useState(0)
   useEffect(() => {
-    if (overview.loaded) setItems(writeMobileOverview(overview.value))
+    setItems(readMobileOverview(node))
+    setProjects(readMobileProjects(node))
+  }, [node])
+  useEffect(() => {
+    if (overview.loaded) setItems(writeMobileOverview(overview.value, node))
     else if (overview.failed) setItems(current => current || [])
-  }, [overview.loaded, overview.value, overview.failed])
+  }, [overview.loaded, overview.value, overview.failed, node])
   usePageEffect(() => pollWhileVisible(async () => { setActivityTick(tick => tick + 1) }, 30000).stop, [])
-  const [projects, setProjects] = useState<MobileProject[] | null>(() => readMobileProjects())
+  const [projects, setProjects] = useState<MobileProject[] | null>(() => readMobileProjects(node))
   const native = useNativeSessionList()
   const unmanagedNative = useMemo(() => unmanagedNativeSessions(native.value, items || overview.value), [native.value, items, overview.value])
   const allItems = useMemo<OverviewItem[]>(() => [...(items || []), ...unmanagedNative.map(session => {

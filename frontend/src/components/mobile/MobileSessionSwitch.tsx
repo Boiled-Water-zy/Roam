@@ -9,6 +9,10 @@ import { MobileSheet, SheetRow, SheetSection } from '../shell/MobileSheet'
 
 const RECENT = 6
 
+function shortSessionTag(name: string): string {
+  return name.match(/\d{4}(?:-[a-z0-9]+)?$/i)?.[0] || name.slice(-6)
+}
+
 export function MobileSessionSwitch({ open, active, terms, onPick, onAll, onClose }: {
   open: boolean
   active: string | null
@@ -21,30 +25,34 @@ export function MobileSessionSwitch({ open, active, terms, onPick, onAll, onClos
   const overview = useSessionOverview(open), native = useNativeSessionList(open)
   const items = [...overview.value, ...unmanagedNativeSessions(native.value, overview.value).map(nativeSessionRecord)].sort((a, b) => b.lastActivity - a.lastActivity)
 
-  const afterSheetGone = (fn: () => void) => {
-    let done = false
-    const run = () => { if (done) return; done = true; window.removeEventListener('popstate', run); fn() }
-    window.addEventListener('popstate', run)
-    setTimeout(run, 300) // 没压过历史记录（桌面窄窗）就不会有 popstate，兜底
-    onClose()
-  }
-
   const opened = terms.map(name => items.find(item => item.name === name) || { name, label: sessionLabel(name), lastActivity: 0, dormant: false, running: false, waiting: false })
   const waiting = items.filter(s => s.waiting && s.name !== active && !terms.includes(s.name))
   const recent = items.filter(s => !s.dormant && !s.waiting && s.name !== active && !terms.includes(s.name)).slice(0, RECENT)
-  const row = (s: OverviewItem) => (
-    <SheetRow key={s.name} minHeight={56} active={s.name === active}
-      icon={s.agent ? <AgentLogo kind={s.agent} size={16} /> : <TerminalIcon size={16} />}
-      title={<span className="ttl">{s.project && <span className="pj">{s.project} ·</span>}<span className="nm">{s.label}</span></span>}
-      desc={s.mem?.paused ? t('session.mem.paused') : s.name === active ? t('workspace.current') : s.waiting ? (s.tail || t('mobile.st.waiting')) : s.running ? t('mobile.st.running') : t('mobile.st.idle')}
-      onClick={() => afterSheetGone(() => onPick(s.name))} />
-  )
+  const visibleRows = [...opened, ...waiting, ...recent]
+  const labelCounts = new Map<string, number>()
+  for (const item of visibleRows) {
+    const project = 'project' in item ? item.project || '' : ''
+    const key = `${project}\0${item.label}`
+    labelCounts.set(key, (labelCounts.get(key) || 0) + 1)
+  }
+  const row = (s: OverviewItem) => {
+    const duplicate = (labelCounts.get(`${s.project || ''}\0${s.label}`) || 0) > 1
+    const disambiguator = duplicate ? (s.branch || shortSessionTag(s.name)) : ''
+    const statusText = s.mem?.paused ? t('session.mem.paused') : s.name === active ? t('workspace.current') : s.waiting ? (s.tail || t('mobile.st.waiting')) : s.running ? t('mobile.st.running') : t('mobile.st.idle')
+    return (
+      <SheetRow key={s.name} minHeight={56} active={s.name === active}
+        icon={s.agent ? <AgentLogo kind={s.agent} size={16} /> : <TerminalIcon size={16} />}
+        title={<span className="ttl">{s.project && <span className="pj">{s.project} ·</span>}<span className="nm">{s.label}</span></span>}
+        desc={disambiguator ? `${disambiguator} · ${statusText}` : statusText}
+        onClick={() => { onPick(s.name); onClose() }} />
+    )
+  }
   return (
     <MobileSheet open={open} title={t('mobile.switchSession')} onClose={onClose}>
       {opened.length > 0 && <><SheetSection>{t('mobile.switchOpened')}</SheetSection>{opened.map(row)}</>}
       {waiting.length > 0 && <><SheetSection>{t('inbox.waiting')}</SheetSection>{waiting.map(row)}</>}
       {recent.length > 0 && <><SheetSection>{t('mobile.switchRecent')}</SheetSection>{recent.map(row)}</>}
-      <SheetRow icon={<TabsIcon size={16} />} title={t('project.allSessions')} onClick={() => afterSheetGone(onAll)} />
+      <SheetRow icon={<TabsIcon size={16} />} title={t('project.allSessions')} onClick={() => { onClose(); onAll() }} />
     </MobileSheet>
   )
 }

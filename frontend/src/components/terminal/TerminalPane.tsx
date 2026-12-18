@@ -101,6 +101,7 @@ export default function TerminalPane(props: {
   antigravityChat?: Record<string, string>
   mcodeChat?: Record<string, string>
   onRename: (oldName: string, newName: string) => void
+  onRevived?: (from: string, to: string) => void
   /** 标签拖拽排序；不传就不可拖（独立单终端页没有多标签） */
   onReorder?: (name: string, to: number) => void
   sessionVisible?: boolean
@@ -134,12 +135,25 @@ export default function TerminalPane(props: {
 }) {
   const registeredAgents = useRegisteredAgents()
   const node = useCurrentNodeId()
-  const { terms, active, setActive, closeTerm, pageTabs, activePage, onPageTab, onClosePage, onClosePages, tabBarHost, tabLead, tabEnd, fontSize, setFontSize, statusMap, setStatus, activityMap, termRefs, sendKey, onCollapse, claudeMap, codexMap, openCodeMap, agentKinds, antigravityChat, mcodeChat, onRename, onReorder, sessionVisible = true, focus, onNew, onOpenSession, inspector, onOpenFile, onOpenGit, fileTabs, activeFile, taskDir, sessionTask, onReturnToSession, onFileTab, onCloseFile, onPinFile, onFileMode, reveal } = props
+  const { terms, active, setActive, closeTerm, pageTabs, activePage, onPageTab, onClosePage, onClosePages, tabBarHost, tabLead, tabEnd, fontSize, setFontSize, statusMap, setStatus, activityMap, termRefs, sendKey, onCollapse, claudeMap, codexMap, openCodeMap, agentKinds, antigravityChat, mcodeChat, onRename, onRevived, onReorder, sessionVisible = true, focus, onNew, onOpenSession, inspector, onOpenFile, onOpenGit, fileTabs, activeFile, taskDir, sessionTask, onReturnToSession, onFileTab, onCloseFile, onPinFile, onFileMode, reveal } = props
   const activeProject = useSessionProject(active)
   const activeLabel = useSessionLabel(active)
   const opaqueLabel = !!activeProject && (activeLabel === active || /^\d{4}-\d{4}-\d{4}-\d{4}(?:-[a-z0-9]+)?$/i.test(activeLabel))
+  const activeShortId = active ? (active.match(/\d{4}(?:-[a-z0-9]+)?$/i)?.[0] || active.slice(-6)) : ''
+  const duplicateActiveLabel = !!active && !opaqueLabel && terms.some(other =>
+    other !== active
+    && sessionLabel(other) === activeLabel
+    && (sessionProject(other)?.key || '') === (activeProject?.key || ''),
+  )
+  const activeDisambiguator = duplicateActiveLabel
+    ? (activeProject?.branch && terms.every(other => other === active || sessionLabel(other) !== activeLabel || sessionProject(other)?.branch !== activeProject.branch)
+      ? activeProject.branch
+      : activeShortId)
+    : undefined
   const islandTitle = opaqueLabel ? activeProject.name : activeLabel
-  const islandDetail = opaqueLabel ? activeLabel.match(/\d{4}(?:-[a-z0-9]+)?$/i)?.[0] : activeProject?.name
+  const islandDetail = opaqueLabel
+    ? activeShortId
+    : [activeProject?.name, activeDisambiguator].filter(Boolean).join(' · ') || undefined
   const tabs = terms
   const curFile = activeFile || ''
   const taskOf = (name: string) => sessionTask?.(name) || taskKeyOf(name, sessionProject(name)?.worktree)
@@ -343,6 +357,10 @@ export default function TerminalPane(props: {
   const dot = active ? dotOf(active) : 'var(--danger)'
   const { coarse: isTouch, phone: isPhone } = useLayout()
   const visibleSession = sessionVisible && !curFile && active && !preparingSession(active) ? active : null
+  const activeRef = useRef(active)
+  activeRef.current = active
+  const visibleSessionRef = useRef(visibleSession)
+  visibleSessionRef.current = visibleSession
   const activeIdentity = active ? activityMap?.[active]?.identity : undefined
   const recoveryScreenSnapshot = useSessionScreen(isPhone ? visibleSession : null, { identity: activeIdentity })
   const reconnectFailure = !!visibleSession && codexReconnectFailed(recoveryScreenSnapshot.raw)
@@ -378,6 +396,23 @@ export default function TerminalPane(props: {
       setSessionViews(views => ({ ...views, [active]: view }))
     },
   })) : []
+  const handleRevived = useCallback((from: string, to: string) => {
+    if (!from || !to || from === to) return
+    setSessionLayouts((prev) => {
+      if (!(from in prev)) return prev
+      const next = { ...prev }
+      delete next[from]
+      return next
+    })
+    setRecentMobileTerms((prev) => [...new Set(prev.map(name => (name === from ? to : name)))])
+    const savedView = sessionViews[from] ?? readPersisted(sessionViewKey(node, from))
+    if (savedView) {
+      writePersisted(sessionViewKey(node, to), savedView)
+      setSessionViews(views => ({ ...views, [to]: savedView as SessionView }))
+    }
+    if (onRevived) onRevived(from, to)
+    else onRename(from, to)
+  }, [node, onRename, onRevived, sessionViews, setSessionViews])
   const sendRaw = (s: string) => { if (active) termRefs.current[active]?.send(s, true) } // keepFocus：不抢 xterm 焦点 → 软键盘不收起
   // 滚上去看历史后，输入前需先回到底部。
   // 发送前先回到底部退出 copy-mode，省去手动按「底」。
@@ -610,19 +645,23 @@ export default function TerminalPane(props: {
   const onTermFileDrop = async (e: React.DragEvent) => {
     const files = Array.from(e.dataTransfer.files || [])
     if (!files.length || !active) return
+    const targetSession = active
+    const targetNode = node
+    const targetCwd = cwd
     const imgs = files.filter((f) => f.type.startsWith('image/'))
     const rest = files.filter((f) => !f.type.startsWith('image/'))
     const saved: string[] = []
     try {
       if (imgs.length) saved.push(...(await upload('/tmp', imgs)).saved)
       if (rest.length) {
-        if (!cwd) { message.error(t('chat.cwdMissing')) }
-        else saved.push(...(await upload(cwd, rest)).saved)
+        if (!targetCwd) { message.error(t('chat.cwdMissing')) }
+        else saved.push(...(await upload(targetCwd, rest)).saved)
       }
     } catch (err: any) { message.error(t('terminal.imageUploadFailed', { message: err.message })); return }
     if (!saved.length) return
-    exitCopyMode()
-    termRefs.current[active]?.send(atPaths(saved), true)
+    if (currentNodeId() !== targetNode || activeRef.current !== targetSession || visibleSessionRef.current !== targetSession) return
+    termRefs.current[targetSession]?.toBottom()
+    termRefs.current[targetSession]?.send(atPaths(saved), true)
   }
   // 拖到终端区：直接把 @路径 送进当前会话（claude/codex TUI 或 shell 提示符的光标处）。
   const onTermDrop = (e: React.DragEvent) => {
@@ -655,8 +694,12 @@ export default function TerminalPane(props: {
   const [ctx, setCtx] = useState<{ x: number; y: number; session: string; selection: string; paneId?: string } | null>(null)
   const [pasteOpen, setPasteOpen] = useState(false)
   const [pasteSession, setPasteSession] = useState('')
+  const [pasteNode, setPasteNode] = useState<string | null>(node)
   const [pasteText, setPasteText] = useState('')
   const [renameSession, setRenameSession] = useState<string | null>(null)
+  useEffect(() => {
+    setPasteOpen(false)
+  }, [active, node])
   const knownDirectory = visibleSession ? claudeMap[visibleSession]?.dir || codexMap[visibleSession]?.dir || openCodeMap[visibleSession]?.dir : undefined
   const visiblePreparing = !!visibleSession && preparingSession(visibleSession)
   usePageEffect(() => {
@@ -690,10 +733,13 @@ export default function TerminalPane(props: {
 
   const sendPaste = (session: string, text: string) => {
     if (!text) return
+    if (activeRef.current !== session || visibleSessionRef.current !== session) return
     termRefs.current[session]?.send(text.replace(/\r\n/g, '\n'), true)
   }
   const openManualPaste = (session: string) => {
+    if (activeRef.current !== session || visibleSessionRef.current !== session) return
     setPasteSession(session)
+    setPasteNode(currentNodeId())
     setPasteText('')
     setPasteOpen(true)
   }
@@ -710,6 +756,8 @@ export default function TerminalPane(props: {
    * 万一真撞了名，下面会拿实际路径和预敲的比一次，不一致就明说。
    */
   const pasteImage = async (session: string, rawFiles: File[]) => {
+    const targetNode = currentNodeId()
+    if (activeRef.current !== session || visibleSessionRef.current !== session) return
     const files = rawFiles.map((f, i) => makeClipboardImageFile(f, f.type, i))
     const expected = files.map((f) => uploadedPathOf('/tmp', f))
     // 末尾补一个空格：紧接着打字时不会和路径粘成一坨。
@@ -717,6 +765,7 @@ export default function TerminalPane(props: {
     message.loading({ content: t('terminal.imageUploading'), key: 'img-paste', duration: 0 })
     try {
       const res = await upload('/tmp', files)
+      if (currentNodeId() !== targetNode) return
       const saved: string[] = res.saved || []
       const drifted = saved.filter((p, i) => p !== expected[i])
       if (drifted.length) {
@@ -736,10 +785,14 @@ export default function TerminalPane(props: {
     }
   }
   const pasteClipboard = async (session: string) => {
+    const targetNode = currentNodeId()
+    const stillBound = () => currentNodeId() === targetNode && activeRef.current === session && visibleSessionRef.current === session
+    if (!stillBound()) return
     try {
       if (navigator.clipboard?.read) {
         try {
           const items = await navigator.clipboard.read()
+          if (!stillBound()) return
           const imageFiles: File[] = []
           let text = ''
           for (const item of items) {
@@ -752,15 +805,18 @@ export default function TerminalPane(props: {
               }
             }
           }
+          if (!stillBound()) return
           if (imageFiles.length > 0) { pasteImage(session, imageFiles); return }
           if (text) { sendPaste(session, text); return }
         } catch { /* clipboard.read() failed — fall through to readText */ }
       }
+      if (!stillBound()) return
       const text = await navigator.clipboard.readText()
+      if (!stillBound()) return
       if (text) sendPaste(session, text)
       else openManualPaste(session)
     } catch {
-      openManualPaste(session)
+      if (stillBound()) openManualPaste(session)
     }
   }
   const selText = ctx?.selection?.trim() || ''
@@ -1209,7 +1265,12 @@ export default function TerminalPane(props: {
       {/* 终端视图的话筒：识别结果填到命令行上，回车才发（同 /type 的约定）。对话视图的话筒在 composer 里，不重复。
           不看 showVoiceButton：那个开关管的是手机上的悬浮圆钮；工具条这枚和 composer 里那枚一样常在 */}
       {active && !inChat && !isPhone && (
-        <VoiceInput toolbar hotkey accent="var(--accent)" onResult={(text) => { api('POST', `/sessions/${encodeURIComponent(active)}/type`, { text }).catch((e: any) => message.error(e.message)) }} />
+        <VoiceInput toolbar hotkey scope={JSON.stringify([node ?? null, active])} disabled={!visibleSession || visibleSession !== active} accent="var(--accent)" onResult={(text) => {
+          const targetSession = active
+          const targetNode = node
+          if (currentNodeId() !== targetNode || activeRef.current !== targetSession || visibleSessionRef.current !== targetSession) return
+          api('POST', `/sessions/${encodeURIComponent(targetSession)}/type`, { text }).catch((e: any) => message.error(e.message))
+        }} />
       )}
       <span className="tt-sep" />
       <TBtn icon={promptOff ? TI.bellOff : TI.bellOn} label={t('prompt.popup')} on={!promptOff}
@@ -1303,11 +1364,12 @@ export default function TerminalPane(props: {
           const termNativeId = nativeIdOf(termName)
           const padding = termNativeId || !hasLayoutEntry || layoutEntry?.backend === 'native' ? 0 : 6
           const isVisibleTab = termName === active && !curFile
+          const termInteractiveAgent = !!(agentKinds[termName] || claudeMap[termName]?.running || codexMap[termName]?.running || openCodeMap[termName]?.running || antigravityChat?.[termName] || mcodeChat?.[termName])
           // 非当前终端不能用 display:none：xterm 会暂停渲染且容器尺寸归零，切换或关闭当前标签时
           // 下一张 WebGL 画布要经过“重新量尺寸 → 清画布 → 重画”，中间会露出 1~2 帧黑屏。
-          // visibility:hidden 保留真实尺寸并让后台画布保持就绪；pointerEvents/zIndex 隔离交互与层叠。
+          // visibility:hidden 保留真实尺寸并让后台画布保持就绪；inert + pointerEvents/zIndex 隔离焦点与交互。
           // 单会话通知条放在各会话独立 flex 列内，避免切换不同会话时改变兄弟终端高度触发 SIGWINCH。
-          return <div key={termName} aria-hidden={!isVisibleTab} style={{
+          return <div key={termName} ref={(el) => { if (el) el.inert = !isVisibleTab }} aria-hidden={!isVisibleTab} style={{
             position: 'absolute', inset: 0, display: 'flex', flexDirection: 'column',
             background: 'var(--bg-term)',
             visibility: isVisibleTab ? 'inherit' : 'hidden',
@@ -1346,25 +1408,28 @@ export default function TerminalPane(props: {
               <PageActivityProvider active={termName === visibleSession}>
                 <NativeSession embedded id={termNativeId} sessionName={termName} node={node} projects={[]} onChanged={refreshSessionLists} onSession={onOpenSession} onOpenFile={openFileFromChat} onOpenGit={openGitFromChat} />
               </PageActivityProvider>
-            ) : <NativeSplitWorkspace
-              ref={(h) => { termRefs.current[termName] = h; splitRefs.current[termName] = h }}
-              name={termName}
-              fontSize={fontSize}
-              active={termName === active}
-              viewportActive={termName === visibleSession && !renderedChat}
-              layoutState={layoutEntry ?? null}
-              layoutLoading={!hasLayoutEntry}
-              onLayoutRefresh={() => { void refreshLayoutMenuState(termName) }}
-              onFocusPane={(windowId, paneId) => { void runTerminalAction(termName, { action: 'focus-pane', windowId, paneId }) }}
-              onResizeSplit={(windowId, nodeId, ratio, expectedVersion) => { void runTerminalAction(termName, { action: 'resize-split', windowId, nodeId, ratio, expectedVersion }) }}
-              onSelectWindow={(windowId) => { void runTerminalAction(termName, { action: 'select-window', windowId }) }}
-              onNewWindow={() => { void runTerminalAction(termName, { action: 'new-window' }) }}
-              onStatus={(s) => setStatus(termName, s)}
-              onRevived={onRename}
-              onContextMenu={({ x, y, selection, paneId }) => { setActive(termName); setCtx({ x, y, session: termName, selection, paneId }) }}
-              onSelectionMenu={({ selection }) => { setActive(termName); setCtx(null); if (selection.trim()) { copyText(selection); message.success(t('common.copied')) } }}
-              onPaste={() => { setActive(termName); pasteClipboard(termName) }}
-              onImagePaste={(files) => { setActive(termName); pasteImage(termName, files) }} />}
+            ) : <div ref={(el) => { if (el) el.inert = !isVisibleTab || !!renderedChat }} style={{ width: '100%', height: '100%' }}>
+              <NativeSplitWorkspace
+                ref={(h) => { termRefs.current[termName] = h; splitRefs.current[termName] = h }}
+                name={termName}
+                fontSize={fontSize}
+                active={termName === active}
+                viewportActive={termName === visibleSession && !renderedChat}
+                interactiveAgent={termInteractiveAgent}
+                layoutState={layoutEntry ?? null}
+                layoutLoading={!hasLayoutEntry}
+                onLayoutRefresh={() => { void refreshLayoutMenuState(termName) }}
+                onFocusPane={(windowId, paneId) => { void runTerminalAction(termName, { action: 'focus-pane', windowId, paneId }) }}
+                onResizeSplit={(windowId, nodeId, ratio, expectedVersion) => { void runTerminalAction(termName, { action: 'resize-split', windowId, nodeId, ratio, expectedVersion }) }}
+                onSelectWindow={(windowId) => { void runTerminalAction(termName, { action: 'select-window', windowId }) }}
+                onNewWindow={() => { void runTerminalAction(termName, { action: 'new-window' }) }}
+                onStatus={(s) => setStatus(termName, s)}
+                onRevived={handleRevived}
+                onContextMenu={({ x, y, selection, paneId }) => { if (termName !== activeRef.current || termName !== visibleSessionRef.current) return; setActive(termName); setCtx({ x, y, session: termName, selection, paneId }) }}
+                onSelectionMenu={({ selection }) => { if (termName !== activeRef.current || termName !== visibleSessionRef.current) return; setActive(termName); setCtx(null); if (selection.trim()) { copyText(selection); message.success(t('common.copied')) } }}
+                onPaste={() => { if (termName !== activeRef.current || termName !== visibleSessionRef.current) return; setActive(termName); void pasteClipboard(termName) }}
+                onImagePaste={(files) => { if (termName !== activeRef.current || termName !== visibleSessionRef.current) return; setActive(termName); void pasteImage(termName, files) }} />
+            </div>}
             {!preparingSession(termName) && <SessionLifecycleDraftNotice name={termName} />}
             {renderedChat === 'claude' && (
               <div className="tt-chat-overlay">
@@ -1394,7 +1459,11 @@ export default function TerminalPane(props: {
             </div>}
             {/* 悬浮话筒只留给手机：桌面的在工具条上（重命名旁边） */}
             {!prompt && !termNativeId && showVoice && isPhone && !renderedChat && (
-              <VoiceInput accent="var(--accent)" onResult={(text) => { api('POST', `/sessions/${encodeURIComponent(termName)}/type`, { text }).catch((e: any) => message.error(e.message)) }} />
+              <VoiceInput scope={JSON.stringify([node ?? null, termName])} disabled={!isVisibleTab || termName !== visibleSession} accent="var(--accent)" onResult={(text) => {
+                const targetNode = node
+                if (currentNodeId() !== targetNode || activeRef.current !== termName || visibleSessionRef.current !== termName) return
+                api('POST', `/sessions/${encodeURIComponent(termName)}/type`, { text }).catch((e: any) => message.error(e.message))
+              }} />
             )}
             </div>
           </div>
@@ -1477,9 +1546,11 @@ export default function TerminalPane(props: {
         destroyOnClose
         onCancel={() => setPasteOpen(false)}
         onOk={() => {
-          sendPaste(pasteSession, pasteText)
+          if (currentNodeId() === pasteNode && activeRef.current === pasteSession && visibleSessionRef.current === pasteSession) {
+            sendPaste(pasteSession, pasteText)
+            message.success(t('terminal.pasted'))
+          }
           setPasteOpen(false)
-          message.success(t('terminal.pasted'))
         }}
       >
         <Input.TextArea

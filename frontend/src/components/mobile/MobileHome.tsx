@@ -1,8 +1,9 @@
 import { usePageEffect } from '../../page-activity'
 // 手机首页只给状态摘要；会话提醒与项目收尾都在项目页处理。
-import { useCallback, useState, type ReactNode } from 'react'
+import { useCallback, useEffect, useState, type ReactNode } from 'react'
 import { Spin } from 'antd'
 import { api } from '../../api'
+import { currentNodeId, useCurrentNodeId } from '../cluster/node-url'
 import { useI18n } from '../../i18n'
 import { AgentLogo, ChevronRight, FolderIcon, TerminalIcon } from '../../icons'
 import { BranchIcon } from '../git/parts'
@@ -33,14 +34,31 @@ export default function MobileHome({ last, onOpen, onNav, onOpenProject }: {
   onOpenProject: (p: { name: string; dir: string }) => void
 }) {
   const { t } = useI18n()
-  const [items, setItems] = useState<Item[] | null>(() => readMobileOverview())
+  const node = useCurrentNodeId()
+  const [items, setItems] = useState<Item[] | null>(() => readMobileOverview(node))
   const [inbox, setInbox] = useState<Inbox[]>([])
-  const [projects, setProjects] = useState<MobileProject[] | null>(() => readMobileProjects())
+  const [projects, setProjects] = useState<MobileProject[] | null>(() => readMobileProjects(node))
   const [host, setHost] = useState<Host | null>(null)
   const [hostStatus, setHostStatus] = useState<'loading' | 'ready' | 'unavailable'>('loading')
   const [overviewError, setOverviewError] = useState(false)
 
-  const loadLive = useCallback(() => api('GET', '/sessions/overview').then((r) => { setItems(writeMobileOverview(r.data.items || [])); setOverviewError(false) }).catch(() => { setOverviewError(true); setItems((c) => c || []) }), [])
+  useEffect(() => {
+    setItems(readMobileOverview(node))
+    setProjects(readMobileProjects(node))
+  }, [node])
+
+  const loadLive = useCallback(() => {
+    const reqNode = node
+    return api('GET', '/sessions/overview').then((r) => {
+      if (currentNodeId() !== reqNode) return
+      setItems(writeMobileOverview(r.data.items || [], reqNode))
+      setOverviewError(false)
+    }).catch(() => {
+      if (currentNodeId() !== reqNode) return
+      setOverviewError(true)
+      setItems((c) => c || [])
+    })
+  }, [node])
   usePageEffect(() => {
     let stop = false
     const slow = () => {

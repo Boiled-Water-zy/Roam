@@ -5,6 +5,15 @@ export type WorkspaceChange = {
   add?: string[]; remove?: string[]; order?: string[]; active?: string
   files?: TabSet['files']; removeFiles?: string[]; activeFile?: string
 }
+export type LocalSelection = { active: string; activeFile: string }
+export type LocalSelectionStorage = {
+  read: () => LocalSelection | null
+  write: (selection: LocalSelection) => void
+}
+export type WorkspaceUpdateOptions = {
+  /** 'reconcile' means background roster/server cleanup dropped an item without an explicit user close. */
+  reason?: 'local' | 'reconcile' | 'replace'
+}
 type Request = (method: string, path: string, body?: unknown, options?: { signal?: AbortSignal }) => Promise<{ data: WorkspaceState }>
 const empty = (): WorkspaceState => ({ revision: 0, terms: [], active: '', files: [], activeFile: '' })
 
@@ -36,18 +45,82 @@ export function workspaceChange(before: TabSet, after: TabSet): WorkspaceChange 
   return change
 }
 
-export function createWorkspaceState(request: Request, seed: () => TabSet, migrated: () => void) {
+function hasSharedChange(change: WorkspaceChange): boolean {
+  return Boolean(
+    change.add?.length
+    || change.remove?.length
+    || change.order
+    || change.files?.length
+    || change.removeFiles?.length,
+  )
+}
+
+export function createWorkspaceState(
+  request: Request,
+  seed: () => TabSet,
+  migrated: () => void,
+  selectionStorage?: LocalSelectionStorage,
+) {
   let server = empty()
-  let snapshot = { state: server, loaded: false, error: false }
+  let localActive = ''
+  let localActiveFile = ''
+  let selectionInitialized = false
+  let unavailableActive: string | null = null
+  let snapshot = { state: server, loaded: false, error: false, unavailableActive: null as string | null }
   let pending: WorkspaceChange[] = []
   let inFlight: Promise<void> | undefined
   const listeners = new Set<() => void>()
+
+  const persistSelection = () => {
+    selectionStorage?.write({ active: localActive, activeFile: localActiveFile })
+  }
+
+  const syncSelection = (merged: WorkspaceState, loaded: boolean) => {
+    if (!selectionInitialized) {
+      if (!loaded) return
+      const stored = selectionStorage?.read() ?? null
+      if (stored !== null) {
+        localActive = stored.active && merged.terms.includes(stored.active) ? stored.active : ''
+        localActiveFile = stored.activeFile && merged.files.some(f => f.path === stored.activeFile) ? stored.activeFile : ''
+      } else {
+        localActive = merged.active
+        localActiveFile = merged.activeFile
+      }
+      selectionInitialized = true
+      persistSelection()
+      return
+    }
+    let changed = false
+    if (localActive && !merged.terms.includes(localActive)) {
+      // Never auto-jump to a sibling session when our selected session disappears remotely.
+      unavailableActive = localActive
+      localActive = ''
+      changed = true
+    }
+    if (localActiveFile && !merged.files.some(f => f.path === localActiveFile)) {
+      localActiveFile = ''
+      changed = true
+    }
+    if (changed) persistSelection()
+  }
+
   const emit = (loaded = snapshot.loaded, error = snapshot.error) => {
-    const state = pending.reduce(applyWorkspaceChange, server)
-    if (JSON.stringify(state) === JSON.stringify(snapshot.state) && loaded === snapshot.loaded && error === snapshot.error) return
+    const merged = pending.reduce(applyWorkspaceChange, server)
+    syncSelection(merged, loaded)
+    const state: WorkspaceState = {
+      ...merged,
+      active: selectionInitialized ? localActive : merged.active,
+      activeFile: selectionInitialized ? localActiveFile : merged.activeFile,
+    }
+    if (
+      JSON.stringify(state) === JSON.stringify(snapshot.state)
+      && loaded === snapshot.loaded
+      && error === snapshot.error
+      && unavailableActive === snapshot.unavailableActive
+    ) return
     if (JSON.stringify(state.terms) === JSON.stringify(snapshot.state.terms)) state.terms = snapshot.state.terms
     if (JSON.stringify(state.files) === JSON.stringify(snapshot.state.files)) state.files = snapshot.state.files
-    snapshot = { state, loaded, error }
+    snapshot = { state, loaded, error, unavailableActive }
     listeners.forEach(listener => listener())
   }
   const accept = (state: WorkspaceState) => { if (state.revision >= server.revision) server = state }
@@ -86,13 +159,35 @@ export function createWorkspaceState(request: Request, seed: () => TabSet, migra
     subscribe: (listener: () => void) => { listeners.add(listener); return () => { listeners.delete(listener) } },
     getSnapshot: () => snapshot,
     refresh,
-    update: (update: (state: WorkspaceState) => TabSet) => {
-      const change = workspaceChange(snapshot.state, update(snapshot.state))
-      if (!Object.keys(change).length) return
-      pending.push(change)
+    clearUnavailable: () => {
+      if (!unavailableActive) return
+      unavailableActive = null
       emit()
-      // Batch synchronous tab and selection changes into a single write.
-      void Promise.resolve().then(() => refresh()).catch(() => {})
+    },
+    update: (update: (state: WorkspaceState) => TabSet, options?: WorkspaceUpdateOptions) => {
+      const before = snapshot.state
+      const after = update(before)
+      const change = workspaceChange(before, after)
+      const reason = options?.reason || 'local'
+      const nextActive = after.active && after.terms.includes(after.active) ? after.active : ''
+      const nextActiveFile = after.activeFile && after.files.some(f => f.path === after.activeFile) ? after.activeFile : ''
+      const selectionChanged = !selectionInitialized || nextActive !== localActive || nextActiveFile !== localActiveFile
+      const lostDuringReconcile = reason === 'reconcile' && !!before.active && !nextActive
+      if (!Object.keys(change).length && !selectionChanged) return
+      localActive = nextActive
+      localActiveFile = nextActiveFile
+      selectionInitialized = true
+      if (lostDuringReconcile) unavailableActive = before.active
+      else if (nextActive || reason === 'local' || reason === 'replace') unavailableActive = null
+      persistSelection()
+      if (hasSharedChange(change)) {
+        pending.push(change)
+        emit()
+        // Batch synchronous tab and selection changes into a single write.
+        void Promise.resolve().then(() => refresh()).catch(() => {})
+      } else {
+        emit()
+      }
     },
   }
 }

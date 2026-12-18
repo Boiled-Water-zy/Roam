@@ -21,6 +21,7 @@ export interface NativeSplitWorkspaceProps {
   fontSize: number
   active: boolean
   viewportActive?: boolean
+  interactiveAgent?: boolean
   layoutState?: SessionWindowsState | null
   layoutLoading?: boolean
   onLayoutRefresh?: () => void
@@ -46,6 +47,7 @@ const NativeSplitWorkspace = forwardRef<NativeSplitWorkspaceHandle, NativeSplitW
       fontSize,
       active,
       viewportActive,
+      interactiveAgent = false,
       layoutState,
       layoutLoading = false,
       onLayoutRefresh,
@@ -206,6 +208,7 @@ const NativeSplitWorkspace = forwardRef<NativeSplitWorkspaceHandle, NativeSplitW
             fontSize={fontSize}
             active={active}
             viewportActive={viewportActive}
+            interactiveAgent={interactiveAgent}
             onStatus={onStatus}
             onLayoutChange={scheduleLayoutRefresh}
             onRevived={onRevived}
@@ -261,6 +264,7 @@ const NativeSplitWorkspace = forwardRef<NativeSplitWorkspaceHandle, NativeSplitW
             return (
               <div
                 key={win.id}
+                ref={(el) => { if (el) el.inert = !isWindowVisible }}
                 data-window-id={win.id}
                 style={{
                   position: 'absolute',
@@ -294,6 +298,7 @@ const NativeSplitWorkspace = forwardRef<NativeSplitWorkspaceHandle, NativeSplitW
                           active={active && isCurrent}
                           viewportActive={(viewportActive ?? active) && isCurrent}
                           focused={active && isCurrent && isFocused}
+                          interactiveAgent={interactiveAgent}
                           preferWebgl={preferWebgl}
                           onStatus={isCurrent && isFocused ? onStatus : undefined}
                           onLayoutChange={scheduleLayoutRefresh}

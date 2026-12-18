@@ -23,6 +23,8 @@ import { createTerminalRenderer, disposeTerminalWebgl, sharedTerminalRendererPoo
 import { createTerminalOutputBatcher, type TerminalOutputBatcher } from './terminal-output-batcher'
 import { containsEraseScrollback, createTerminalScrollFollow, scrollRestoreTarget } from './terminal-scroll-follow'
 import { stripMouseEnableBytes, stripMouseEnableStr, type MouseMode } from './terminal-mouse-mode'
+import { isTerminalAutoQueryReply } from './native-protocol'
+import { shouldMoveCursorOnTap, shouldSuppressSyntheticMouseDown } from './terminal-tap-guard'
 import { bindTerminalInput, clearTerminalInputContext } from './terminal-ime'
 import { isTerminalPasteShortcut, forwardAuthorizationPaste } from './terminal-paste'
 import { useI18n } from '../../i18n'
@@ -191,6 +193,7 @@ const Term = forwardRef<TermHandle, {
   active: boolean
   viewportActive?: boolean
   focused?: boolean
+  interactiveAgent?: boolean
   preferWebgl?: boolean
   restore?: boolean
   startupAuthorization?: boolean
@@ -202,8 +205,12 @@ const Term = forwardRef<TermHandle, {
   onSelectionMenu?: (e: { x: number; y: number; selection: string }) => void
   onPaste?: () => void // Ctrl+Shift+V / Cmd+V：交父组件走应用粘贴（读剪贴板→失败弹手动框）
   onImagePaste?: (files: File[]) => void // 粘贴事件含图片时回调（绕过键盘拦截时的兜底）
-}>(function Term({ name, paneId, fontSize, active, viewportActive, focused, preferWebgl = true, restore = true, startupAuthorization = false, onStatus, onLayoutChange, onRevived, onContextMenu, onSelectionMenu, onPaste, onImagePaste }, ref) {
+}>(function Term({ name, paneId, fontSize, active, viewportActive, focused, interactiveAgent = false, preferWebgl = true, restore = true, startupAuthorization = false, onStatus, onLayoutChange, onRevived, onContextMenu, onSelectionMenu, onPaste, onImagePaste }, ref) {
   const { coarse } = useLayout()
+  const coarseRef = useRef(coarse)
+  coarseRef.current = coarse
+  const interactiveAgentRef = useRef(interactiveAgent)
+  interactiveAgentRef.current = interactiveAgent
   const { t } = useI18n()
   const elRef = useRef<HTMLDivElement>(null)
   const handoffCanvasRef = useRef<HTMLCanvasElement>(null)
@@ -224,6 +231,11 @@ const Term = forwardRef<TermHandle, {
   activeRef.current = active
   const viewportActiveRef = useRef(viewportActive ?? active)
   viewportActiveRef.current = viewportActive ?? active
+  const inputActive = active && (viewportActive ?? active)
+  const inputActiveRef = useRef(inputActive)
+  inputActiveRef.current = inputActive
+  const pasteTimerRef = useRef<ReturnType<typeof setTimeout>>()
+  const pasteRequestRef = useRef(0)
   const scrollFollow = useRef(createTerminalScrollFollow(!!paneId))
   const latestScrollFrame = useRef<number>()
   const outputBatcherRef = useRef<TerminalOutputBatcher>()
@@ -603,11 +615,15 @@ const Term = forwardRef<TermHandle, {
     outputBatcherRef.current = batcher
     const utf8Encoder = new TextEncoder()
     ws.onopen = () => {
+      if (unmounted.current || wsRef.current !== ws) {
+        try { ws.close() } catch {}
+        return
+      }
       if (t0) clearTerminalInputContext(t0)
       silentReconnect.current = false
       retryDelay.current = RETRY_BASE_MS
       onStatus?.('connected')
-      if (!coarse && focusedRef.current) termRef.current?.focus()
+      if (!coarseRef.current && focusedRef.current && inputActiveRef.current) termRef.current?.focus()
       // query 已经决定了新 pty 的尺寸，把它记为“已同步”。若连接建立期间布局又变了，
       // applyResize 会只补发最终的新尺寸；没有变化则不再发送一次重复 resize。
       lastSent.current = requested || { cols: 0, rows: 0 }
@@ -629,6 +645,7 @@ const Term = forwardRef<TermHandle, {
       }, 600)
     }
     ws.onmessage = (e) => {
+      if (unmounted.current || wsRef.current !== ws) return
       const t = termRef.current
       if (!t) return
       if (typeof e.data === 'string') {
@@ -716,11 +733,12 @@ const Term = forwardRef<TermHandle, {
 
   useImperativeHandle(ref, () => ({
     send: (s, keepFocus) => {
+      if (!inputActiveRef.current) return
       const term = termRef.current
       if (term) clearTerminalInputContext(term)
       const ws = wsRef.current
       if (ws && ws.readyState === 1) ws.send(s)
-      if (!keepFocus && !coarse) term?.focus()
+      if (!keepFocus && !coarseRef.current) term?.focus()
     },
     fit: () => { applyResize() },
     copy: () => {
@@ -932,23 +950,23 @@ const Term = forwardRef<TermHandle, {
       scheduleResize()
     }).catch(() => {})
 
-    let pasteTimer: ReturnType<typeof setTimeout> | undefined
-    let pasteRequest = 0
     const schedulePaste = () => {
+      if (!inputActiveRef.current) return
       const socket = wsRef.current
-      const request = ++pasteRequest
-      clearTimeout(pasteTimer)
-      pasteTimer = window.setTimeout(() => {
-        if (request !== pasteRequest) return
+      const request = ++pasteRequestRef.current
+      clearTimeout(pasteTimerRef.current)
+      pasteTimerRef.current = window.setTimeout(() => {
+        if (request !== pasteRequestRef.current || !inputActiveRef.current || unmounted.current || wsRef.current !== socket) return
         if (!startupAuthorization) {
           onPaste?.()
         } else if (socket?.readyState === WebSocket.OPEN && navigator.clipboard?.readText) {
           void forwardAuthorizationPaste(socket, () => navigator.clipboard.readText(),
-            () => request === pasteRequest && wsRef.current === socket && !unmounted.current).catch(() => {})
+            () => request === pasteRequestRef.current && inputActiveRef.current && wsRef.current === socket && !unmounted.current).catch(() => {})
         }
       }, 250)
     }
     term.attachCustomKeyEventHandler((e) => {
+      if (!inputActiveRef.current) return false
       if (e.type !== 'keydown') return true
       if (e.shiftKey && (e.key === 'PageUp' || e.key === 'PageDown')) scrollFollow.current.onShiftPageKey()
       // Shift+Enter → CSI u 序列 \x1b[13;2u：让 Claude Code / Codex 等 TUI 识别为换行而非提交。
@@ -1000,6 +1018,8 @@ const Term = forwardRef<TermHandle, {
     themeObs.observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme'] })
 
     const releaseInput = bindTerminalInput(term, data => {
+      if (!inputActiveRef.current) return
+      if (isTerminalAutoQueryReply(data)) return
       const ws = wsRef.current
       if (ws?.readyState === WebSocket.OPEN) ws.send(data)
     })
@@ -1056,6 +1076,7 @@ const Term = forwardRef<TermHandle, {
     let touchSelecting = false
     let selAnchor: { start: Cell; end: Cell } | null = null
     const onTS = (e: TouchEvent) => {
+      if (!inputActiveRef.current) return
       lastY = e.touches[0].clientY; acc = 0
       clearTimeout(lpTimer)
       tapStart = e.touches.length === 1 ? { x: e.touches[0].clientX, y: e.touches[0].clientY } : null
@@ -1092,6 +1113,7 @@ const Term = forwardRef<TermHandle, {
     // 捕获阶段 + stopPropagation：开启终端鼠标上报时，xterm 会把滚轮/触摸转成
     // 鼠标事件发给后端，与我们的滚轮处理重复。这里抢先独占，避免双重滚动。
     const onTM = (e: TouchEvent) => {
+      if (!inputActiveRef.current) return
       const x = e.touches[0].clientX, y = e.touches[0].clientY
       if (touchSelecting) {
         // 长按选词后不抬手直接拖：从锚点词向两侧扩选（跟随手指，不再滚动）
@@ -1138,6 +1160,7 @@ const Term = forwardRef<TermHandle, {
       e.preventDefault(); e.stopPropagation()
     }
     const onMouseUp = (e: MouseEvent) => {
+      if (!inputActiveRef.current) { mouseDownAt = null; return }
       const sel = termRef.current?.getSelection() || ''
       if (sel.trim()) {
         onSelectionMenu?.({ x: e.clientX, y: e.clientY, selection: sel })
@@ -1145,9 +1168,17 @@ const Term = forwardRef<TermHandle, {
         return
       }
       // 左键单击(无拖选、无修饰键、几乎未移动) → 移光标到点按处；触屏 tap 已在 touchend 处理，
-      // 靠时间窗滤掉其后补发的合成 mouseup，避免重复移动。
-      if (e.button === 0 && mouseDownAt && !e.shiftKey && !e.altKey && !e.ctrlKey && !e.metaKey
-        && performance.now() - lastTouchEndAt > 700
+      // 靠时间窗滤掉其后补发的合成 mouseup，交互式 Agent/备用屏下粗指针也不再合成方向键。
+      const term = termRef.current
+      if (term && e.button === 0 && mouseDownAt && !e.shiftKey && !e.altKey && !e.ctrlKey && !e.metaKey
+        && shouldMoveCursorOnTap({
+          source: 'mouse',
+          coarse: coarseRef.current,
+          interactiveAgent: interactiveAgentRef.current,
+          altScreen: term.buffer.active.type === 'alternate',
+          mouseModeOn: mouseMode.current.on,
+          msSinceTouchEnd: performance.now() - lastTouchEndAt,
+        })
         && Math.abs(e.clientX - mouseDownAt.x) < 5 && Math.abs(e.clientY - mouseDownAt.y) < 5) {
         sendMoveCursor(e.clientX, e.clientY)
       }
@@ -1156,6 +1187,7 @@ const Term = forwardRef<TermHandle, {
     const onTouchEnd = (e: TouchEvent) => {
       clearTimeout(lpTimer)
       lastTouchEndAt = performance.now()
+      if (!inputActiveRef.current) { touchSelecting = false; selAnchor = null; tapStart = null; return }
       const sel = termRef.current?.getSelection() || ''
       const t = e.changedTouches[0]
       if (touchSelecting) {
@@ -1173,11 +1205,22 @@ const Term = forwardRef<TermHandle, {
         tapStart = null
         return
       }
-      // 单指轻点(所有手指已离屏、几乎未移动、无选区) → 移光标到点按处
+      // 单指轻点(所有手指已离屏、几乎未移动、无选区)：普通 shell 允许安全移光标，
+      // 交互式 Agent / 全屏备用屏 / 鼠标模式只聚焦，不向远端合成方向键。
       if (t && tapStart && e.touches.length === 0
         && Math.hypot(t.clientX - tapStart.x, t.clientY - tapStart.y) < 12) {
-        sendMoveCursor(t.clientX, t.clientY)
-        termRef.current?.focus()
+        const term = termRef.current
+        if (term && shouldMoveCursorOnTap({
+          source: 'touch',
+          coarse: coarseRef.current,
+          interactiveAgent: interactiveAgentRef.current,
+          altScreen: term.buffer.active.type === 'alternate',
+          mouseModeOn: mouseMode.current.on,
+          msSinceTouchEnd: 0,
+        })) {
+          sendMoveCursor(t.clientX, t.clientY)
+        }
+        term?.focus()
       }
       tapStart = null
     }
@@ -1193,6 +1236,7 @@ const Term = forwardRef<TermHandle, {
     // 捕获阶段独占右键 mousedown，阻止 xterm 把它转发给后端。
     // 这样无论后端鼠标模式开关，右键都只剩前端这一个菜单。
     const onMouseDownCapture = (e: MouseEvent) => {
+      if (!inputActiveRef.current) return
       if (e.button === 2) {
         // 右键菜单里有「关闭当前窗格」等动作，得先把服务端 active pane
         // 同步到右键点击位置，否则菜单操作的还是上一次左键选中的旧 pane。
@@ -1208,6 +1252,10 @@ const Term = forwardRef<TermHandle, {
         selectPaneAtClient(e.clientX, e.clientY)
         if (startupAuthorization) schedulePaste()
         else onPaste?.()
+        return
+      }
+      if (e.button === 0 && shouldSuppressSyntheticMouseDown(performance.now() - lastTouchEndAt)) {
+        mouseDownAt = null
         return
       }
       if (e.button === 0) mouseDownAt = { x: e.clientX, y: e.clientY }
@@ -1226,7 +1274,8 @@ const Term = forwardRef<TermHandle, {
       if (touchRangeRef.current && !term.hasSelection()) { touchRangeRef.current = null; setHandles(null) }
     })
     const onPasteCapture = (e: ClipboardEvent) => {
-      ++pasteRequest
+      ++pasteRequestRef.current
+      if (!inputActiveRef.current) return
       if (startupAuthorization) {
         e.preventDefault()
         e.stopPropagation()
@@ -1234,7 +1283,7 @@ const Term = forwardRef<TermHandle, {
         const clipboard = e.clipboardData
         if (socket && clipboard) {
           void forwardAuthorizationPaste(socket, () => clipboard.getData('text/plain'),
-            () => wsRef.current === socket && !unmounted.current).catch(() => {})
+            () => inputActiveRef.current && wsRef.current === socket && !unmounted.current).catch(() => {})
         }
         return
       }
@@ -1287,8 +1336,9 @@ const Term = forwardRef<TermHandle, {
       el.removeEventListener('touchcancel', onTouchCancel)
       el.removeEventListener('contextmenu', onCtx)
       clearTimeout(lpTimer)
-      ++pasteRequest
-      clearTimeout(pasteTimer)
+      ++pasteRequestRef.current
+      clearTimeout(pasteTimerRef.current)
+      pasteTimerRef.current = undefined
       selDisp.dispose()
       el.removeEventListener('paste', onPasteCapture, { capture: true } as any)
       el.removeEventListener('drop', onDropGuard)
@@ -1312,7 +1362,11 @@ const Term = forwardRef<TermHandle, {
       outputBatcherRef.current?.dispose()
       outputBatcherRef.current = undefined
       connectIfNeededRef.current = undefined
-      try { wsRef.current?.close() } catch {}
+      const ws = wsRef.current
+      wsRef.current = undefined
+      hasServerFrame.current = false
+      lastSent.current = { cols: 0, rows: 0 }
+      try { ws?.close() } catch {}
       // 拆终端务必吞异常：这里是 React 的 effect cleanup，抛出去会顺着卸载流程把整棵树炸掉
       // （整页黑屏，而不只是这一个标签坏掉）。xterm 的 WebGL addon 就踩过——它按新版内核的
       // 私有字段做卸载判断，配到旧内核上必抛 TypeError，于是「关一个会话/改一次名」就黑屏。
@@ -1378,6 +1432,22 @@ const Term = forwardRef<TermHandle, {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [paneId, viewportActive, isFocused])
 
+  // 失活、切去后台或被对话/文件层覆盖时立即失焦并清掉残留 IME / 延迟粘贴上下文，防止输入落入旧会话。
+  useEffect(() => {
+    if (inputActive) return
+    clearTimeout(pasteTimerRef.current)
+    pasteTimerRef.current = undefined
+    pasteRequestRef.current++
+    const term = termRef.current
+    if (!term) return
+    clearTerminalInputContext(term)
+    const activeEl = document.activeElement
+    if (activeEl instanceof HTMLElement && elRef.current?.contains(activeEl)) {
+      activeEl.blur()
+    }
+    term.blur()
+  }, [inputActive])
+
   // 隐藏标签保留布局与终端缓冲，近期标签保留 GPU 渲染池，切回时零重建并按 focused 恢复焦点。
   useEffect(() => {
     rendererActivationRef.current?.(active && preferWebgl)
@@ -1388,11 +1458,11 @@ const Term = forwardRef<TermHandle, {
       resumeHealPending.current = 'none'
       runResumeHeal(heal)
     }
-    if (coarse || !isFocused) return
+    if (coarse || !isFocused || !inputActive) return
     const raf = requestAnimationFrame(() => termRef.current?.focus())
     return () => cancelAnimationFrame(raf)
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [active, isFocused, preferWebgl, coarse])
+  }, [active, isFocused, inputActive, preferWebgl, coarse])
 
   // 触摸选区手柄（Android 风格泪滴）：start 挂在选区首字符左下、end 挂在末字符右下，可拖动微调
   const handleSize = 22

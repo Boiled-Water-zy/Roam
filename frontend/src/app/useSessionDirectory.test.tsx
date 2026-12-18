@@ -1,13 +1,30 @@
 // @vitest-environment jsdom
-import { cleanup, renderHook, waitFor } from '@testing-library/react'
-import { afterEach, expect, it, vi } from 'vitest'
+import { act, cleanup, renderHook, waitFor } from '@testing-library/react'
+import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { useSessionDirectory } from './useSessionDirectory'
 
 const snapshot = vi.hoisted(() => ({ value: [] as any[], closingNames: new Set<string>() }))
+const nodeState = vi.hoisted(() => ({ current: null as string | null }))
+const apiMock = vi.hoisted(() => vi.fn())
 vi.mock('../session-overview', () => ({ useSessionOverview: () => snapshot }))
 vi.mock('../components/sessions/native-session-list', () => ({ useNativeSessionList: () => ({ value: [], loaded: true }) }))
-vi.mock('../api', () => ({ api: vi.fn(async () => [{ id: '$1', name: 'closing' }, { id: '$2', name: 'remaining', last_activity: '1795161193', project_id: 'proj-db', dir: '/repo' }]) }))
-afterEach(() => { snapshot.value = []; snapshot.closingNames = new Set(); cleanup() })
+vi.mock('../components/cluster/node-url', () => ({
+  currentNodeId: () => nodeState.current,
+  useCurrentNodeId: () => nodeState.current,
+}))
+vi.mock('../api', () => ({ api: apiMock }))
+
+beforeEach(() => {
+  nodeState.current = null
+  snapshot.value = []
+  snapshot.closingNames = new Set()
+  apiMock.mockReset().mockImplementation(async () => [
+    { id: '$1', name: 'closing' },
+    { id: '$2', name: 'remaining', last_activity: '1795161193', project_id: 'proj-db', dir: '/repo' },
+  ])
+})
+afterEach(() => { cleanup() })
+
 it('removes closing sessions from stale CLI lists and workspace identities', async () => {
   snapshot.closingNames = new Set()
   const view = renderHook(() => useSessionDirectory())
@@ -33,4 +50,34 @@ it('reads timestamp and persisted project_id from /sessions and merges overview 
   expect(byName.remaining.agent).toBe('antigravity')
   expect(byName.closing.projectKey).toBe('proj-overview')
   expect(byName.creating.projectKey).toBe('proj-new')
+})
+
+it('keeps replaced session IDs intact even while stale overview still lists the old dormant ID', async () => {
+  const oldId = '2026-1218-0900-aaaa'
+  const newId = '2026-1218-0905-bbbb'
+  apiMock.mockResolvedValue([{ id: oldId, name: oldId }])
+  snapshot.value = [{ name: oldId, label: 'Dormant', lastActivity: 1, dormant: true, running: false, waiting: false }]
+
+  const { result } = renderHook(() => useSessionDirectory())
+  await waitFor(() => expect(result.current.sessListLoaded).toBe(true))
+  act(() => result.current.replaceId(oldId, newId))
+
+  expect(result.current.sessIds?.byId[newId]).toBe(newId)
+  expect(result.current.sessIds?.byId[oldId]).toBeUndefined()
+})
+
+it('drops stale /sessions responses from a previous node after switching nodes', async () => {
+  let resolveOld!: (v: unknown) => void
+  nodeState.current = 'node-a'
+  apiMock.mockImplementationOnce(() => new Promise(resolve => { resolveOld = resolve }))
+    .mockResolvedValueOnce([{ id: 'n-b', name: 'beta-on-b' }])
+
+  const { result, rerender } = renderHook(() => useSessionDirectory())
+  nodeState.current = 'node-b'
+  rerender()
+
+  await waitFor(() => expect(result.current.sessList.map(s => s.name)).toEqual(['beta-on-b']))
+  await act(async () => { resolveOld([{ id: 'n-a', name: 'stale-on-a' }]) })
+  expect(result.current.sessList.map(s => s.name)).toEqual(['beta-on-b'])
+  expect(result.current.sessIds?.byId['n-a']).toBeUndefined()
 })

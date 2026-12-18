@@ -13,6 +13,9 @@ const mocks = vi.hoisted(() => ({
   layout: { size: 'large' as 'large' | 'compact', pointer: 'fine' as 'fine' | 'coarse', phone: false, desktop: true, coarse: false, keyboard: 0 },
   termMounts: [] as Array<{ name: string; paneId?: string }>,
   termUnmounts: [] as Array<{ name: string; paneId?: string }>,
+  voiceProps: [] as Array<{ scope?: string; disabled?: boolean }>,
+  labels: {} as Record<string, string>,
+  projects: {} as Record<string, { key: string; name: string; branch?: string }>,
 }))
 
 vi.mock('../../api', () => ({
@@ -32,11 +35,16 @@ vi.mock('../sessions/session-lifecycle', async importOriginal => ({
 vi.mock('../sessions/SessionLifecyclePanel', () => ({ PendingSessionLifecycle: () => null, SessionInitialTaskBanner: () => null, SessionLifecycleDraftNotice: () => null }))
 vi.mock('../sessions/SessionReviewStatus', () => ({ default: () => null }))
 vi.mock('../sessions/SessionMemoryControl', () => ({ SessionMemoryBanner: () => null }))
-vi.mock('../sessions/session-label', () => ({ TabName: ({ name }: { name: string }) => <span>{name}</span>, sessionDisplay: (n: string) => n, sessionLabel: (n: string) => n, sessionNativeId: (n?: string | null) => n?.startsWith('roami:') ? n.slice(6) : null, useSessionLabel: (n: string | null) => n || '', useSessionLabelRevision: () => '0:en' }))
-vi.mock('../sessions/session-project', () => ({ sessionProject: () => undefined, useSessionProject: () => undefined }))
+vi.mock('../sessions/session-label', () => ({ TabName: ({ name }: { name: string }) => <span>{mocks.labels[name] || name}</span>, sessionDisplay: (n: string) => mocks.labels[n] || n, sessionLabel: (n: string) => mocks.labels[n] || n, sessionNativeId: (n?: string | null) => n?.startsWith('roami:') ? n.slice(6) : null, useSessionLabel: (n: string | null) => (n ? mocks.labels[n] || n : ''), useSessionLabelRevision: () => '0:en' }))
+vi.mock('../sessions/session-project', () => ({ sessionProject: (n?: string | null) => (n ? mocks.projects[n] : undefined), useSessionProject: (n?: string | null) => (n ? mocks.projects[n] : undefined) }))
 vi.mock('./session-screen', () => ({ readSessionScreen: vi.fn(), useSessionScreen: () => ({ raw: '' }) }))
 vi.mock('../prompt', () => ({ PromptDialog: () => null }))
-vi.mock('../chat/VoiceInput', () => ({ VoiceInput: () => null }))
+vi.mock('../chat/VoiceInput', () => ({
+  VoiceInput: (props: any) => {
+    mocks.voiceProps.push({ scope: props.scope, disabled: props.disabled })
+    return <div data-testid={`voice-${props.scope || 'none'}`} data-disabled={String(!!props.disabled)} />
+  },
+}))
 vi.mock('../chat/ClaudeChat', () => ({ default: () => null }))
 vi.mock('../chat/CodexChat', () => ({ default: () => null }))
 vi.mock('../chat/OpenCodeChat', () => ({ default: () => null }))
@@ -125,6 +133,9 @@ beforeEach(() => {
   localStorage.setItem('ttmux-locale', 'zh-CN')
   mocks.termMounts = []
   mocks.termUnmounts = []
+  mocks.voiceProps = []
+  mocks.labels = {}
+  mocks.projects = {}
   mocks.lifecycleOps = []
   mocks.layout = { size: 'large', pointer: 'fine', phone: false, desktop: true, coarse: false, keyboard: 0 }
   mocks.api.mockImplementation((_method: string, path: string) => {
@@ -229,5 +240,36 @@ describe('TerminalPane tab preloading and banner isolation', () => {
     expect(hiddenWindow.style.pointerEvents).toBe('none')
     expect(activeWindow.style.visibility).toBe('inherit')
     expect(activeWindow.style.pointerEvents).toBe('inherit')
+  })
+
+  it('marks background mobile retained tabs inert, binds voice input scope/disabled, and disambiguates duplicate mobile titles', async () => {
+    mocks.layout = { size: 'compact', pointer: 'coarse', phone: true, desktop: false, coarse: true, keyboard: 0 }
+    const a = '2026-1218-1100-aaaa'
+    const b = '2026-1218-1101-bbbb'
+    mocks.labels = { [a]: 'Roami', [b]: 'Roami' }
+    mocks.projects = { [a]: { key: 'p1', name: 'Repo' }, [b]: { key: 'p1', name: 'Repo' } }
+    mocks.api.mockImplementation((_method: string, path: string) => {
+      if (path === `/sessions/${a}/windows`) return Promise.resolve(layoutFor('p-a'))
+      if (path === `/sessions/${b}/windows`) return Promise.resolve(layoutFor('p-b'))
+      return Promise.resolve({ data: {} })
+    })
+
+    const { getByTestId, rerender, container } = render(paneEl({ terms: [a, b], active: a }))
+    await waitFor(() => expect(getByTestId(`term-${a}-p-a`)).toBeTruthy())
+
+    rerender(paneEl({ terms: [a, b], active: b }))
+    await waitFor(() => expect(getByTestId(`term-${b}-p-b`)).toBeTruthy())
+
+    const layerA = getByTestId(`term-${a}-p-a`).closest('[aria-hidden]') as HTMLElement
+    const layerB = getByTestId(`term-${b}-p-b`).closest('[aria-hidden]') as HTMLElement
+    expect(layerA.inert).toBe(true)
+    expect(layerB.inert).toBe(false)
+
+    // Floating mobile voice buttons carry scoped identities and disable background tabs.
+    expect(getByTestId(`voice-${JSON.stringify([null, a])}`).getAttribute('data-disabled')).toBe('true')
+    expect(getByTestId(`voice-${JSON.stringify([null, b])}`).getAttribute('data-disabled')).toBe('false')
+
+    // Mobile top bar disambiguates duplicate labels in the same project.
+    expect(container.querySelector('.tt-sesshead .project-name')?.textContent).toContain('1101-bbbb')
   })
 })

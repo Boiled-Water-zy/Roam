@@ -26,13 +26,17 @@ import { usePageEffect } from '../../page-activity'
 // 各自单独挂了本 hook；通用的「先关最上层 antd 弹层」桥接留待后续。
 import { useEffect, useRef } from 'react'
 
-export type Frame = { id: number; onDismiss: () => void }
+export type Frame = { id: number; onDismiss: () => void; href?: string }
 
 // ── 纯栈逻辑（导出给测试；组件侧只用下面的 hook）─────────────────────
 const stack: Frame[] = []
 let seq = 0
 /** 我们自己发出、还没回来的 history.back() 条数 */
 let pendingSelfBack = 0
+
+function currentHref(): string {
+  return typeof location !== 'undefined' ? location.href : ''
+}
 
 export function stackSize(): number { return stack.length }
 
@@ -44,25 +48,26 @@ export function stackSize(): number { return stack.length }
  * 两者交错会把当前位置挪到别人的记录上，表现成「按一次返回退了两页」。
  * 复用记录之后，双挂载净效果是 0 次 history 操作。
  */
-let pendingRetire: (() => void) | null = null
+let pendingRetire: { back: () => void; href: string } | null = null
 let flushScheduled = false
-function scheduleRetire(back: () => void) {
-  pendingRetire = back
+function scheduleRetire(back: () => void, href: string) {
+  pendingRetire = { back, href }
   if (flushScheduled) return
   flushScheduled = true
   queueMicrotask(() => {
     flushScheduled = false
-    const run = pendingRetire
+    const entry = pendingRetire
     pendingRetire = null
-    if (!run) return // 被新帧复用了
+    if (!entry) return // 被新帧复用或已被路由变更取消
+    if (entry.href && currentHref() !== entry.href) return // 路由已切换，不能再发 back() 把新路由退回
     pendingSelfBack++
-    run()
+    entry.back()
   })
 }
 
 /** 打开：压一帧并返回它的 id。`push` 由调用方注入，测试里可以替身。 */
 export function pushFrame(onDismiss: () => void, push: () => void): number {
-  const f: Frame = { id: ++seq, onDismiss }
+  const f: Frame = { id: ++seq, onDismiss, href: currentHref() }
   stack.push(f)
   if (pendingRetire) pendingRetire = null // 复用上一帧还没退掉的那条记录
   else push()
@@ -78,9 +83,10 @@ export function retireFrame(id: number, back: () => void) {
   const i = stack.findIndex((f) => f.id === id)
   if (i < 0) return // 已经被 popstate 或 hashchange 收走了
   const top = i === stack.length - 1
-  stack.splice(i, 1)
+  const [frame] = stack.splice(i, 1)
   if (!top) return
-  scheduleRetire(back)
+  if (frame.href && currentHref() !== frame.href) return
+  scheduleRetire(back, frame.href || '')
 }
 
 /** popstate：退一帧。返回被关掉的帧；是我们自己发的 back 则吞掉并返回 null。 */
@@ -94,6 +100,7 @@ export function handlePop(): Frame | null {
 
 /** 路由变了：所有覆盖层一起关，栈清空（不碰 history——路由自己已经动过了） */
 export function handleHashChange() {
+  pendingRetire = null
   if (!stack.length) return
   const live = stack.splice(0, stack.length)
   for (const f of live) f.onDismiss()

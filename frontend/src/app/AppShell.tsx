@@ -110,12 +110,12 @@ function AppShellContent({ routing, logout }: AppShellProps) {
   }, [prefs.p2pEnabled])
 
   const projectActions = useProjectActions({ data, directory, workspace, runtime, isMobile, agentKinds, go })
-  const { tree, openTerm, closeTerm, renameOpenTerm, onTreeProject, newTerminalInTask, newTerminalAt, activeTaskLabel } = projectActions
+  const { tree, openTerm, closeTerm, renameOpenTerm, reviveOpenTerm, onTreeProject, newTerminalInTask, newTerminalAt, activeTaskLabel } = projectActions
   const keys = useWorkspaceShortcuts({ hasSider, workspace, inspector, tree, activeProject, newTerminalInTask, closeTerm, setNewTaskDir: projectActions.setNewTaskDir })
   const termPane = <WorkspaceTerminals workspace={workspace} runtime={runtime} inspector={inspector} pages={pageTabsState}
     routing={routing} hasSider={hasSider} sessionVisible={sessionVisible} agentKinds={agentKinds} antigravityChat={inventory.value.antigravityChat} mcodeChat={inventory.value.mcodeChat} activeTaskLabel={activeTaskLabel}
     taskDir={activeTask && !isLooseTask(activeTask) ? activeTask : (activeProject?.dir || '')}
-    actions={{ openTerm, closeTerm, renameOpenTerm, newTerminalInTask }} />
+    actions={{ openTerm, closeTerm, renameOpenTerm, reviveOpenTerm, newTerminalInTask }} />
   openTermRef.current = (n) => openTerm(n)
   const page = <AppRoutes visible={workspace.pageVisible} openPages={pageTabsState.pageTabs} hasDock={terms.length > 0} routing={routing} isMobile={isMobile} active={active} projects={treeSrc.projects}
     projectDirectory={{ loaded: directory.projectsLoaded, error: directory.projectsError, retry: directory.refresh,

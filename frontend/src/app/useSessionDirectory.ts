@@ -3,29 +3,36 @@ import { useNativeSessionList } from '../components/sessions/native-session-list
 import { nativeSessionName, nativeSessionRecord, unmanagedNativeSessions, type SessionAgent } from '../components/sessions/session-record'
 import { isAgentKind } from '../agent-kind'
 import { api } from '../api'
+import { currentNodeId, useCurrentNodeId } from '../components/cluster/node-url'
 import { isInfraSession } from '../components/sessions/infra-session'
 import { setSessionLabels } from '../components/sessions/session-label'
 import { useSessionOverview } from '../session-overview'
 
 export function useSessionDirectory() {
+  const node = useCurrentNodeId()
   const [cliIds, setSessIds] = useState<{ byId: Record<string, string>; byName: Record<string, string> } | null>(null)
   const native = useNativeSessionList()
   const overview = useSessionOverview()
   const [cliSessions, setSessList] = useState<{ name: string; label?: string; lastActivity?: number; agent?: SessionAgent; nativeSessionId?: string; parent?: string; createdBy?: string; projectKey?: string; cwd?: string; state?: string }[]>([])
   const [sessListLoaded, setSessListLoaded] = useState(false)
+  const [replacedIds, setReplacedIds] = useState<Record<string, string>>({})
   const sessReload = useRef<(() => void) | null>(null)
   useEffect(() => {
+    setSessIds(null)
+    setSessList([])
+    setSessListLoaded(false)
+    setReplacedIds({})
     let stop = false
     let inFlight: Promise<void> | null = null
     let queued = false
     const run = (): Promise<void> => {
-      if (stop || document.hidden) return Promise.resolve()
+      if (stop || document.hidden || currentNodeId() !== node) return Promise.resolve()
       if (inFlight) {
         queued = true
         return inFlight
       }
       const req = api('GET', '/sessions').then((list) => {
-        if (stop) return
+        if (stop || currentNodeId() !== node) return
         const byId: Record<string, string> = {}
         const byName: Record<string, string> = {}
         const names: typeof cliSessions = []
@@ -45,10 +52,14 @@ export function useSessionDirectory() {
         setSessIds(current => current && ids.length === Object.keys(current.byId).length && ids.every(id => current.byId[id] === byId[id]) ? current : { byId, byName })
         setSessListLoaded(true)
         setSessList((cur) => (cur.length === names.length && cur.every((x, i) => x.name === names[i].name && x.label === names[i].label && x.lastActivity === names[i].lastActivity && x.agent === names[i].agent && x.nativeSessionId === names[i].nativeSessionId && x.parent === names[i].parent && x.createdBy === names[i].createdBy && x.projectKey === names[i].projectKey && x.cwd === names[i].cwd && x.state === names[i].state) ? cur : names))
-      }).catch(() => { if (!stop) setSessIds((m) => m || { byId: {}, byName: {} }) }) // 拉不到也要放行还原，别把标签卡在空白
+        setReplacedIds(prev => {
+          const entries = Object.entries(prev).filter(([from]) => from in byId)
+          return entries.length === Object.keys(prev).length ? prev : Object.fromEntries(entries)
+        })
+      }).catch(() => { if (!stop && currentNodeId() === node) setSessIds((m) => m || { byId: {}, byName: {} }) }) // 拉不到也要放行还原，别把标签卡在空白
         .finally(() => {
           inFlight = null
-          if (queued && !stop && !document.hidden) {
+          if (queued && !stop && !document.hidden && currentNodeId() === node) {
             queued = false
             void run()
           }
@@ -62,19 +73,30 @@ export function useSessionDirectory() {
     window.addEventListener('roami:sessions-changed', onChanged)
     const t = setInterval(() => { void run() }, 5000)
     return () => { stop = true; clearInterval(t); window.removeEventListener('roami:sessions-changed', onChanged); sessReload.current = null }
-  }, [])
+  }, [node])
 
   const unmanagedNative = useMemo(() => unmanagedNativeSessions(native.value, [...cliSessions, ...overview.value]), [native.value, cliSessions, overview.value])
   const nativeNames = unmanagedNative.map(record => nativeSessionName(record.nativeSessionId)).sort().join('\n')
   const nativeIds = useMemo(() => new Set(nativeNames.split('\n').filter(Boolean)), [nativeNames])
   const sessIds = useMemo(() => {
     if (!cliIds) return null
-    const byId = Object.fromEntries(Object.entries(cliIds.byId).filter(([, name]) => !overview.closingNames?.has(name)))
-    const byName = Object.fromEntries(Object.entries(cliIds.byName).filter(([name]) => !overview.closingNames?.has(name)))
-    for (const name of overview.value.map(item => item.name)) { byId[name] = name; byName[name] = name }
+    const byId = Object.fromEntries(Object.entries(cliIds.byId).filter(([id, name]) => !overview.closingNames?.has(name) && !(id in replacedIds)))
+    const byName = Object.fromEntries(Object.entries(cliIds.byName).filter(([name]) => !overview.closingNames?.has(name) && !(name in replacedIds)))
+    for (const [from, to] of Object.entries(replacedIds)) {
+      if (overview.closingNames?.has(to)) continue
+      if (!(to in byId)) byId[to] = to
+      if (!(to in byName)) byName[to] = to
+      delete byId[from]
+      delete byName[from]
+    }
+    for (const name of overview.value.map(item => item.name)) {
+      if (overview.closingNames?.has(name) || name in replacedIds) continue
+      if (!(name in byId)) byId[name] = name
+      if (!(name in byName)) byName[name] = name
+    }
     for (const name of nativeIds) { byId[name] = name; byName[name] = name }
     return { byId, byName }
-  }, [cliIds, nativeIds, overview.value, overview.closingNames])
+  }, [cliIds, nativeIds, overview.value, overview.closingNames, replacedIds])
   const sessList = useMemo(() => {
     const locations = new Map(overview.value.map(session => [session.name, session]))
     const pending = overview.value.filter(item => item.lifecycle && !cliSessions.some(session => session.name === item.name) && !nativeIds.has(item.name)).map(item => ({ ...item, agent: item.agent || undefined }))
@@ -95,6 +117,22 @@ export function useSessionDirectory() {
     const { [oldName]: _drop, ...rest } = m.byName
     return { byId: { ...m.byId, [id]: newName }, byName: { ...rest, [newName]: id } }
   })
-  return { sessIds, sessList, cliIds, nativeIds, closingNames: overview.closingNames, nativeSessionsLoaded: native.loaded, overviewLoaded: Boolean(overview.loaded), sessListLoaded, rename, refresh: () => sessReload.current?.() }
+  const replaceId = (fromId: string, toId: string) => {
+    if (!fromId || !toId || fromId === toId) return
+    setReplacedIds(prev => (prev[fromId] === toId ? prev : { ...prev, [fromId]: toId }))
+    setSessIds((m) => {
+      if (!m) return { byId: { [toId]: toId }, byName: { [toId]: toId } }
+      const byId = { ...m.byId }
+      const byName = { ...m.byName }
+      delete byId[fromId]
+      delete byName[fromId]
+      byId[toId] = toId
+      byName[toId] = toId
+      return { byId, byName }
+    })
+    setSessList(cur => cur.map(session => (session.name === fromId ? { ...session, name: toId } : session)))
+    sessReload.current?.()
+  }
+  return { sessIds, sessList, cliIds, nativeIds, closingNames: overview.closingNames, nativeSessionsLoaded: native.loaded, overviewLoaded: Boolean(overview.loaded), sessListLoaded, rename, replaceId, refresh: () => sessReload.current?.() }
 }
 export type SessionDirectory = ReturnType<typeof useSessionDirectory>

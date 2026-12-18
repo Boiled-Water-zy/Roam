@@ -90,4 +90,13 @@ describe('back-dismiss stack', () => {
     expect(back).not.toHaveBeenCalled()
     expect(stackSize()).toBe(1)
   })
+
+  it('retire 后紧跟 hashchange 会取消待发 back，避免把新路由弹回', async () => {
+    const back = vi.fn()
+    const id = pushFrame(vi.fn(), () => {})
+    retireFrame(id, back)
+    handleHashChange()
+    await flush()
+    expect(back).not.toHaveBeenCalled()
+  })
 })

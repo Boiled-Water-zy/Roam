@@ -39,10 +39,21 @@ func (a *Handler) resolveSession(token string) string {
 		if st, ok := a.NativeSession(context.Background(), token); ok {
 			return st.SessionID
 		}
+		matched := ""
 		for _, s := range a.ListNativeSummaries(context.Background()) {
-			if s.ID == token || strings.TrimSpace(s.Label) == token {
+			if s.ID == token {
 				return s.ID
 			}
+			if strings.TrimSpace(s.Label) == token {
+				if matched != "" && matched != s.ID {
+					// Refuse ambiguous display-name routing when multiple sessions share a label.
+					return ""
+				}
+				matched = s.ID
+			}
+		}
+		if matched != "" {
+			return matched
 		}
 	}
 
